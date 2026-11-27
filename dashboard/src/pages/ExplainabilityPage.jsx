@@ -1,0 +1,316 @@
+import { useState, useEffect } from 'react'
+import RefreshBar from '../components/RefreshBar'
+import {
+  BarChart, Bar, XAxis, YAxis, CartesianGrid,
+  Tooltip, ResponsiveContainer, Cell
+} from 'recharts'
+
+const FEATURE_DESCRIPTIONS = {
+  response_time_ms:   'Raw HTTP response time in milliseconds',
+  log_response_time:  'log(1 + response_time_ms) — log-scaled latency',
+  status_200:         'Binary: 1 if HTTP 200 OK response',
+  status_400:         'Binary: 1 if HTTP 400 Bad Request response',
+  status_404:         'Binary: 1 if HTTP 404 Not Found response',
+  status_other:       'Binary: 1 if any other HTTP status code',
+  endpoint_health:    'Binary: 1 if request path is /health',
+  endpoint_products:  'Binary: 1 if request path is /products/',
+  endpoint_latency:   'Binary: 1 if request path is /debug/test-latency',
+  endpoint_other:     'Binary: 1 if request path is any other endpoint',
+  is_connection_error:'Binary: 1 if no status code (connection failure)',
+  is_http_error:      'Binary: 1 if HTTP status ≥ 400',
+}
+
+const CustomTooltip = ({ active, payload }) => {
+  if (!active || !payload?.length) return null
+  const d = payload[0].payload
+  return (
+    <div style={{
+      background: 'var(--color-bg-card)', border: '1px solid var(--color-border)',
+      borderRadius: 'var(--radius-sm)', padding: '10px 14px', fontSize: '0.78rem', maxWidth: 260,
+    }}>
+      <div style={{ color: 'var(--color-primary)', fontWeight: 600, marginBottom: 4 }}>
+        {d.feature}
+      </div>
+      <div style={{ color: 'var(--color-text-muted)', marginBottom: 6, lineHeight: 1.4 }}>
+        {FEATURE_DESCRIPTIONS[d.feature] ?? '—'}
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16 }}>
+        <span style={{ color: 'var(--color-text-dim)' }}>MSE:</span>
+        <span style={{ color: 'var(--color-danger)', fontFamily: 'var(--font-mono)' }}>
+          {d.mse?.toFixed(8)}
+        </span>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, marginTop: 4 }}>
+        <span style={{ color: 'var(--color-text-dim)' }}>Rank:</span>
+        <span style={{ color: 'var(--color-warning)' }}>#{d.rank}</span>
+      </div>
+    </div>
+  )
+}
+
+function FeatureBarChart({ features }) {
+  const data = features.map((f, i) => ({
+    feature: f.feature,
+    mse: f.reconstruction_error,
+    rank: i + 1,
+  }))
+
+  const maxMse = Math.max(...data.map(d => d.mse))
+
+  return (
+    <ResponsiveContainer width="100%" height={260}>
+      <BarChart data={data} layout="vertical" margin={{ left: 10, right: 30, top: 10, bottom: 10 }}>
+        <CartesianGrid strokeDasharray="3 3" stroke="var(--color-border-soft)" horizontal={false} />
+        <XAxis
+          type="number"
+          domain={[0, maxMse * 1.15]}
+          tick={{ fill: 'var(--color-text-dim)', fontSize: 11 }}
+          tickFormatter={v => v.toFixed(4)}
+        />
+        <YAxis
+          type="category"
+          dataKey="feature"
+          width={160}
+          tick={{ fill: 'var(--color-text-muted)', fontSize: 11 }}
+        />
+        <Tooltip content={<CustomTooltip />} />
+        <Bar dataKey="mse" radius={[0, 4, 4, 0]} maxBarSize={28}>
+          {data.map((entry, index) => (
+            <Cell
+              key={`cell-${index}`}
+              fill={index === 0 ? '#ef4444' : index === 1 ? '#f97316' : '#f59e0b'}
+              fillOpacity={1 - index * 0.08}
+            />
+          ))}
+        </Bar>
+      </BarChart>
+    </ResponsiveContainer>
+  )
+}
+
+function IncidentSelector({ incidents, selectedIdx, onSelect }) {
+  if (!incidents?.length) return null
+
+  return (
+    <div style={{ marginBottom: 'var(--spacing-md)' }}>
+      <label style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', display: 'block', marginBottom: 6 }}>
+        Select incident to explain:
+      </label>
+      <select
+        value={selectedIdx ?? ''}
+        onChange={e => onSelect(Number(e.target.value))}
+        style={{
+          background: 'var(--color-bg-elevated)',
+          border: '1px solid var(--color-border)',
+          borderRadius: 'var(--radius-sm)',
+          color: 'var(--color-text)',
+          padding: '7px 12px',
+          fontSize: '0.82rem',
+          width: '100%',
+          outline: 'none',
+          cursor: 'pointer',
+        }}
+      >
+        <option value="" disabled>— Choose an incident —</option>
+        {incidents.map((inc, i) => {
+          const time = new Date(inc.timestamp_utc).toLocaleTimeString('en-IN', { hour12: false })
+          return (
+            <option key={i} value={i}>
+              #{i + 1} · {time} · {inc.path} · Error: {inc.reconstruction_error?.toFixed(6)}
+            </option>
+          )
+        })}
+      </select>
+    </div>
+  )
+}
+
+export default function ExplainabilityPage({ data, preSelectedIncident }) {
+  const { incidents, incidentsError, loading, lastRefreshed,
+          refreshPaused, refreshCount, manualRefresh, togglePause } = data
+
+  const incidentList = incidents?.incidents ?? []
+  const [selectedIdx, setSelectedIdx] = useState(0)
+
+  useEffect(() => {
+    if (preSelectedIncident && incidentList.length > 0) {
+      const idx = incidentList.findIndex(
+        i => i.timestamp_utc === preSelectedIncident.timestamp_utc && i.path === preSelectedIncident.path
+      )
+      setSelectedIdx(idx >= 0 ? idx : 0)
+    }
+  }, [preSelectedIncident, incidentList])
+
+  const safeIdx = selectedIdx >= 0 && selectedIdx < incidentList.length ? selectedIdx : 0
+  const incident = incidentList[safeIdx] ?? null
+  const features = incident?.top_contributing_features ?? []
+
+  return (
+    <div className="page-container">
+      <div className="page-header">
+        <h1>🧠 Explainability Inspector</h1>
+        <p className="subtitle">
+          Per-feature reconstruction error breakdown for detected anomaly incidents.
+        </p>
+      </div>
+
+      <RefreshBar
+        lastRefreshed={lastRefreshed}
+        refreshPaused={refreshPaused}
+        refreshCount={refreshCount}
+        onRefresh={manualRefresh}
+        onTogglePause={togglePause}
+        loading={loading}
+      />
+
+      {incidentsError && (
+        <div className="error-banner">⚠ Cannot reach backend: {incidentsError}</div>
+      )}
+
+      {/* Disclaimer — always visible */}
+      <div className="disclaimer-box mb-lg">
+        <strong>⚠ Important — Explainability Disclaimer:</strong><br />
+        The features below show <strong>per-feature reconstruction error contributions</strong> from the LSTM Autoencoder.
+        A high reconstruction error on a feature means the model found that feature deviated most from the learned normal traffic baseline.
+        <br /><br />
+        <strong>These are statistical reconstruction-error contributions, NOT proven causal root causes.</strong>
+        Correlation does not imply causation. Use these signals for investigation guidance only.
+      </div>
+
+      {incidentList.length === 0 ? (
+        <div className="card">
+          <div className="empty-state">
+            <div className="empty-icon">🧠</div>
+            <p>No anomaly incidents recorded yet.<br />The detector will explain anomalies as they are detected.</p>
+          </div>
+        </div>
+      ) : (
+        <>
+          <IncidentSelector
+            incidents={incidentList}
+            selectedIdx={safeIdx}
+            onSelect={setSelectedIdx}
+          />
+
+          {incident && (
+            <>
+              {/* Incident metadata */}
+              <div className="card mb-lg">
+                <div className="section-title">Incident Details</div>
+                <div className="grid-4">
+                  <div>
+                    <div className="metric-label">Timestamp (UTC)</div>
+                    <div style={{ marginTop: 4, fontSize: '0.82rem', fontFamily: 'var(--font-mono)', color: 'var(--color-text-muted)' }}>
+                      {new Date(incident.timestamp_utc).toLocaleString('en-IN', { hour12: false })}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="metric-label">Endpoint</div>
+                    <div style={{ marginTop: 4, fontSize: '0.9rem', fontFamily: 'var(--font-mono)', color: 'var(--color-info)' }}>
+                      {incident.path}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="metric-label">HTTP Status</div>
+                    <div style={{ marginTop: 4 }}>
+                      <span className={`badge ${incident.status_code < 400 ? 'badge-success' : 'badge-danger'}`}>
+                        {incident.status_code}
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="metric-label">Response Time</div>
+                    <div style={{ marginTop: 4, fontSize: '0.9rem', fontFamily: 'var(--font-mono)', color: 'var(--color-text)' }}>
+                      {incident.response_time_ms?.toFixed(1)} ms
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid-2 mt-md">
+                  <div>
+                    <div className="metric-label">Reconstruction Error</div>
+                    <div className="metric-value" style={{ color: 'var(--color-danger)', fontSize: '1.5rem' }}>
+                      {incident.reconstruction_error?.toFixed(8)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="metric-label">Anomaly Threshold</div>
+                    <div className="metric-value" style={{ color: 'var(--color-warning)', fontSize: '1.5rem' }}>
+                      {incident.threshold?.toFixed(8)}
+                    </div>
+                  </div>
+                </div>
+
+                {incident.explanation && (
+                  <div className="mt-md" style={{
+                    fontSize: '0.78rem', color: 'var(--color-text-muted)',
+                    padding: 'var(--spacing-sm)', background: 'var(--color-bg-elevated)',
+                    borderRadius: 'var(--radius-sm)', lineHeight: 1.6,
+                  }}>
+                    {incident.explanation}
+                  </div>
+                )}
+              </div>
+
+              {/* Feature Visualization */}
+              {features.length > 0 ? (
+                <div className="card mb-lg">
+                  <div className="section-title">Top Contributing Features (by Reconstruction Error)</div>
+                  <FeatureBarChart features={features} />
+
+                  {/* Feature detail cards */}
+                  <div className="grid-3 mt-lg">
+                    {features.map((f, i) => (
+                      <div key={i} style={{
+                        background: 'var(--color-bg-elevated)',
+                        borderRadius: 'var(--radius-sm)',
+                        border: `1px solid ${i === 0 ? 'rgba(239,68,68,0.3)' : i === 1 ? 'rgba(249,115,22,0.3)' : 'rgba(245,158,11,0.3)'}`,
+                        padding: 'var(--spacing-md)',
+                      }}>
+                        <div className="flex-between mb-sm">
+                          <span style={{
+                            fontSize: '0.72rem', fontWeight: 700,
+                            color: i === 0 ? 'var(--color-danger)' : i === 1 ? '#f97316' : 'var(--color-warning)',
+                          }}>
+                            #{f.rank} {i === 0 ? '— HIGHEST' : ''}
+                          </span>
+                          <span className={`badge ${i === 0 ? 'badge-danger' : i === 1 ? 'badge-warning' : 'badge-info'}`}>
+                            {f.metric_type?.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <div style={{ fontWeight: 600, fontSize: '0.9rem', marginBottom: 6, fontFamily: 'var(--font-mono)', color: 'var(--color-text)' }}>
+                          {f.feature}
+                        </div>
+                        <div style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)', marginBottom: 8, lineHeight: 1.4 }}>
+                          {FEATURE_DESCRIPTIONS[f.feature] ?? ''}
+                        </div>
+                        <div>
+                          <span style={{ fontSize: '0.72rem', color: 'var(--color-text-dim)' }}>Reconstruction Error: </span>
+                          <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-danger)', fontSize: '0.85rem' }}>
+                            {f.reconstruction_error?.toFixed(8)}
+                          </span>
+                        </div>
+                        <div className="mt-sm" style={{
+                          fontSize: '0.72rem', color: 'var(--color-text-dim)',
+                          fontStyle: 'italic', lineHeight: 1.4,
+                        }}>
+                          {f.note}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="card mb-lg">
+                  <div className="empty-state">
+                    <p>No per-feature breakdown available for this incident.</p>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </div>
+  )
+}

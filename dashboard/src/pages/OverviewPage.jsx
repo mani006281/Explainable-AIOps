@@ -1,0 +1,209 @@
+import StatusCard from '../components/StatusCard'
+import RefreshBar from '../components/RefreshBar'
+
+export default function OverviewPage({ data, onNavigate }) {
+  const { health, dbHealth, aiopsStatus, incidents,
+          healthError, dbError, aiopsError, incidentsError,
+          loading, lastRefreshed, refreshPaused, refreshCount,
+          manualRefresh, togglePause } = data
+
+  const latestResult  = aiopsStatus?.latest_detection_result
+  const incidentList  = incidents?.incidents ?? []
+  const incidentCount = incidents?.incident_count ?? 0
+  const isDetectorReady = aiopsStatus?.detector_ready === true
+
+  return (
+    <div className="page-container">
+      <div className="page-header">
+        <h1>📊 Dashboard Overview</h1>
+        <p className="subtitle">
+          Real-time monitoring of the e-commerce application and LSTM anomaly detector.
+        </p>
+      </div>
+
+      <RefreshBar
+        lastRefreshed={lastRefreshed}
+        refreshPaused={refreshPaused}
+        refreshCount={refreshCount}
+        onRefresh={manualRefresh}
+        onTogglePause={togglePause}
+        loading={loading}
+      />
+
+      {/* System Health Cards */}
+      <div className="section-title">System Health</div>
+      <div className="grid-4 mb-lg">
+        <StatusCard
+          title="FastAPI Backend"
+          icon="🖥️"
+          status={health ? 'ok' : 'error'}
+          detail={health ? `Status: ${health.status}` : null}
+          error={healthError}
+          loading={loading && !health}
+        />
+        <StatusCard
+          title="PostgreSQL Database"
+          icon="🗄️"
+          status={dbHealth ? 'ok' : 'error'}
+          detail={dbHealth ? `Database: ${dbHealth.database}` : null}
+          error={dbError}
+          loading={loading && !dbHealth}
+        />
+        <StatusCard
+          title="LSTM Model"
+          icon="🤖"
+          status={aiopsStatus?.artifacts_loaded ? 'ok' : 'error'}
+          detail={aiopsStatus ? `Threshold: ${aiopsStatus.saved_threshold?.toFixed(6)}` : null}
+          error={aiopsError}
+          loading={loading && !aiopsStatus}
+        />
+        <StatusCard
+          title="Anomaly Detector"
+          icon="🔍"
+          status={isDetectorReady ? 'ok' : (aiopsStatus ? 'warning' : 'error')}
+          metric={aiopsStatus ? `${aiopsStatus.window_size}/${aiopsStatus.window_capacity}` : '—'}
+          metricLabel="Window observations"
+          detail={isDetectorReady ? 'Ready — inference active' : (aiopsStatus ? `Warming up (need ${aiopsStatus.window_capacity})` : null)}
+          error={aiopsError}
+          loading={loading && !aiopsStatus}
+        />
+      </div>
+
+      {/* Anomaly Snapshot */}
+      <div className="section-title">Latest Anomaly Decision</div>
+      {latestResult ? (
+        <div className="card mb-lg">
+          <div className={`anomaly-alert-banner ${latestResult.is_anomaly ? 'is-anomaly' : 'is-normal'}`}>
+            {latestResult.is_anomaly
+              ? '🚨 ANOMALY DETECTED — Reconstruction error exceeds threshold'
+              : '✓ NORMAL — Traffic pattern within expected baseline'}
+          </div>
+          <div className="grid-4">
+            <div>
+              <div className="metric-label">Reconstruction Error</div>
+              <div className="metric-value" style={{
+                color: latestResult.is_anomaly ? 'var(--color-danger)' : 'var(--color-success)',
+                fontSize: '1.5rem'
+              }}>
+                {latestResult.reconstruction_error?.toFixed(6) ?? '—'}
+              </div>
+            </div>
+            <div>
+              <div className="metric-label">Anomaly Threshold</div>
+              <div className="metric-value" style={{ fontSize: '1.5rem', color: 'var(--color-warning)' }}>
+                {latestResult.threshold?.toFixed(6) ?? '—'}
+              </div>
+            </div>
+            <div>
+              <div className="metric-label">Window Size</div>
+              <div className="metric-value" style={{ fontSize: '1.5rem', color: 'var(--color-info)' }}>
+                {latestResult.window_size ?? '—'}/{aiopsStatus?.window_capacity ?? 10}
+              </div>
+            </div>
+            <div>
+              <div className="metric-label">Incidents Recorded</div>
+              <div
+                className="metric-value"
+                style={{ fontSize: '1.5rem', color: incidentCount > 0 ? 'var(--color-danger)' : 'var(--color-success)', cursor: 'pointer' }}
+                onClick={() => onNavigate('incidents')}
+                title="Click to view incident history"
+              >
+                {incidentCount}
+              </div>
+            </div>
+          </div>
+
+          {latestResult.top_feature_contributor && (
+            <div className="mt-md">
+              <div className="metric-label" style={{ marginBottom: 6 }}>Top Contributing Feature</div>
+              <span className="badge badge-warning" style={{ fontSize: '0.8rem' }}>
+                {latestResult.top_feature_contributor.feature} &nbsp;|&nbsp; MSE: {latestResult.top_feature_contributor.mse?.toFixed(6)}
+              </span>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="card mb-lg">
+          {aiopsError ? (
+            <div className="error-banner">⚠ Cannot connect to backend: {aiopsError}</div>
+          ) : !isDetectorReady ? (
+            <div className="empty-state">
+              <div className="empty-icon">⏳</div>
+              <p>Detector warming up. Need {aiopsStatus?.window_capacity ?? 10} HTTP observations. Currently: {aiopsStatus?.window_size ?? 0}.</p>
+            </div>
+          ) : (
+            <div className="loading-state"><div className="spinner" /><span>Loading…</span></div>
+          )}
+        </div>
+      )}
+
+      {/* Recent Incidents Preview */}
+      <div className="flex-between mb-md">
+        <div className="section-title" style={{ marginBottom: 0 }}>Recent Incidents</div>
+        <button className="btn btn-ghost btn-sm" onClick={() => onNavigate('incidents')}>
+          View all →
+        </button>
+      </div>
+
+      {incidentsError ? (
+        <div className="error-banner">⚠ {incidentsError}</div>
+      ) : incidentList.length === 0 ? (
+        <div className="card">
+          <div className="empty-state">
+            <div className="empty-icon">✅</div>
+            <p>{isDetectorReady ? 'No anomaly incidents recorded.' : 'Detector not yet ready.'}</p>
+          </div>
+        </div>
+      ) : (
+        <div className="card">
+          <div className="data-table-wrapper">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Endpoint</th>
+                  <th>Status</th>
+                  <th>Latency</th>
+                  <th>Recon. Error</th>
+                  <th>Top Feature</th>
+                </tr>
+              </thead>
+              <tbody>
+                {incidentList.slice(0, 5).map((inc, i) => {
+                  const topFeat = inc.top_contributing_features?.[0]
+                  return (
+                    <tr key={i} className="row-anomaly">
+                      <td className="text-mono" style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
+                        {new Date(inc.timestamp_utc).toLocaleTimeString('en-IN')}
+                      </td>
+                      <td className="text-mono" style={{ color: 'var(--color-info)' }}>{inc.path}</td>
+                      <td>
+                        <span className={`badge ${inc.status_code < 400 ? 'badge-success' : 'badge-danger'}`}>
+                          {inc.status_code}
+                        </span>
+                      </td>
+                      <td className="text-mono">{inc.response_time_ms?.toFixed(1)} ms</td>
+                      <td className="text-mono" style={{ color: 'var(--color-danger)' }}>
+                        {inc.reconstruction_error?.toFixed(6)}
+                      </td>
+                      <td style={{ color: 'var(--color-warning)', fontSize: '0.78rem' }}>
+                        {topFeat?.feature ?? '—'}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+          {incidentList.length > 5 && (
+            <div style={{ textAlign: 'right', marginTop: 'var(--spacing-sm)' }}>
+              <button className="btn btn-ghost btn-sm" onClick={() => onNavigate('incidents')}>
+                Show all {incidentList.length} incidents →
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
