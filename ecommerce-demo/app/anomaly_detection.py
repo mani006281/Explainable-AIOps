@@ -144,7 +144,7 @@ class AnomalyResult:
 
 # These are set during _load_artifacts() and never modified afterwards.
 _model = None          # keras.Model
-_scaler = None         # sklearn.preprocessing.MinMaxScaler
+_scaler = None         # sklearn.preprocessing.StandardScaler
 _threshold: float = 0.0
 _artifacts_loaded: bool = False
 _load_error: Optional[str] = None
@@ -390,7 +390,7 @@ def _run_inference(window_snapshot: list[dict]) -> tuple[float, list[dict]]:
         dtype=np.float32,
     )  # shape: (WINDOW_SIZE, N_FEATURES) = (10, 12)
 
-    # --- Scale using the saved MinMaxScaler ----------------------------
+    # --- Scale using the saved StandardScaler --------------------------
     # The scaler was fitted on (n_observations, 12).
     # We pass (10, 12), which is perfectly valid.
     scaled = _scaler.transform(raw)  # shape: (10, 12)

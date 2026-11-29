@@ -1,0 +1,11 @@
+# Machine Learning, Feature Engineering, and Anomaly Detection Dependencies
+# Install alongside root requirements.txt when running ML training,
+# sequence preparation, or live LSTM anomaly detection:
+#   pip install -r requirements.txt -r ml/requirements.txt
+
+tensorflow
+numpy
+pandas
+scikit-learn
+joblib
+reportlab

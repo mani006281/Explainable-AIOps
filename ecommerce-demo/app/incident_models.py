@@ -1,0 +1,107 @@
+"""
+ecommerce-demo/app/incident_models.py
+=====================================
+SQLAlchemy ORM models for persistent Explainable AIOps incident management.
+
+Tables defined here:
+* aiops_incidents       - Persistent anomaly incident records
+* aiops_incident_events - Immutable audit log of incident creation & status transitions
+
+Design constraints:
+* Uses a dedicated DeclarativeBase (AiopsBase) so schema creation NEVER
+  touches, alters, or drops existing e-commerce tables.
+* Uses standard SQLAlchemy types (JSON, DateTime(timezone=True), etc.)
+  compatible with PostgreSQL (production) and SQLite (isolated tests).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def utc_now() -> datetime:
+    """Return the current timezone-aware UTC datetime."""
+    return datetime.now(timezone.utc)
+
+
+class AiopsBase(DeclarativeBase):
+    """Dedicated SQLAlchemy Base for AIOps-only tables."""
+
+
+class AiopsIncident(AiopsBase):
+    """Persistent record of a detected anomaly incident."""
+
+    __tablename__ = "aiops_incidents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    incident_id: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+    timestamp_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    path: Mapped[str] = mapped_column(String(255), nullable=False)
+    status_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    response_time_ms: Mapped[float] = mapped_column(Float, nullable=False)
+    reconstruction_error: Mapped[float] = mapped_column(Float, nullable=False)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    top_contributing_features: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="Open")
+    rca_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    response_action: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    events: Mapped[list["AiopsIncidentEvent"]] = relationship(
+        "AiopsIncidentEvent",
+        back_populates="incident",
+        order_by="AiopsIncidentEvent.event_timestamp.asc(), AiopsIncidentEvent.id.asc()",
+        passive_deletes=True,
+    )
+
+    __table_args__ = (
+        Index("ix_aiops_incidents_timestamp_utc", "timestamp_utc"),
+        Index("ix_aiops_incidents_status", "status"),
+        Index("ix_aiops_incidents_severity", "severity"),
+    )
+
+
+class AiopsIncidentEvent(AiopsBase):
+    """Immutable audit trail for incident creation and lifecycle transitions."""
+
+    __tablename__ = "aiops_incident_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    incident_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("aiops_incidents.incident_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    previous_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    new_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    event_timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, index=True
+    )
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    incident: Mapped[AiopsIncident] = relationship(
+        "AiopsIncident",
+        back_populates="events",
+    )

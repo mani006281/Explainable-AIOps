@@ -1,4 +1,5 @@
 import csv
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,7 @@ from urllib.request import urlopen
 # Configuration
 # --------------------------------------------------
 
-BASE_URL = "http://127.0.0.1:8001"
+BASE_URL = os.getenv("AIOPS_API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_DIR / "data"

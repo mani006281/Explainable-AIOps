@@ -1,4 +1,5 @@
 import csv
+import os
 import time
 import sys
 
@@ -12,7 +13,7 @@ from urllib.request import urlopen
 # CONFIGURATION
 # ==================================================
 
-BASE_URL = "http://127.0.0.1:8001"
+BASE_URL = os.getenv("AIOPS_API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_DIR / "data"
@@ -132,7 +133,7 @@ def main():
 
     if not check_server():
         print("\nERROR: The e-commerce server is not responding.")
-        print("Start FastAPI on port 8001 and run this script again.")
+        print(f"Start FastAPI at {BASE_URL} and run this script again.")
         return 1
 
     print("\nServer health check passed.")

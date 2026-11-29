@@ -1,11 +1,13 @@
 import asyncio
 import os
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 from app.database import test_database_connection
 from app.logging.logger import get_logger
@@ -17,8 +19,18 @@ from app.anomaly_detection import (
 )
 
 from app.incident_store import (
+    EXPLANATION_DISCLAIMER,
+    IncidentDatabaseError,
+    IncidentNotFoundError,
+    InvalidIncidentIdError,
+    InvalidIncidentStatusError,
+    InvalidStatusTransitionError,
+    MAX_INCIDENTS,
+    get_incident_by_id,
+    init_incident_store,
+    query_incidents,
     record_incident,
-    get_incident_history,
+    update_incident_status,
 )
 
 from app.routes.products import router as products_router
@@ -28,6 +40,13 @@ from app.routes.order_items import router as order_items_router
 from app.routes.payments import router as payments_router
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Safely initialize only the AIOps persistent tables on startup."""
+    await asyncio.to_thread(init_incident_store)
+    yield
+
+
 app = FastAPI(
     title="E-Commerce Demo Application",
     description=(
@@ -35,6 +54,7 @@ app = FastAPI(
         "for the Explainable AIOps project"
     ),
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 
@@ -185,10 +205,11 @@ async def request_logging_middleware(
                         },
                     )
 
-                    # Record incident in bounded in-memory history.
+                    # Record incident in persistent PostgreSQL store (with safe fallback).
 
                     try:
-                        record_incident(
+                        await asyncio.to_thread(
+                            record_incident,
                             path=request.url.path,
                             status_code=status_code,
                             response_time_ms=response_time_ms,
@@ -351,32 +372,106 @@ def aiops_status():
 
 
 # ---------------------------------------------------------
-# AIOps Incidents Endpoint
+# AIOps Incidents Endpoints
 # ---------------------------------------------------------
 
+class IncidentStatusUpdate(BaseModel):
+    status: str = Field(..., description="Target status: Open, Acknowledged, or Resolved")
+    description: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional operator note recorded in the incident audit log",
+    )
+
+
 @app.get("/aiops/incidents", tags=["AIOps"])
-def aiops_incidents(limit: int = 100):
+async def aiops_incidents(
+    limit: int = Query(default=MAX_INCIDENTS, ge=1, le=MAX_INCIDENTS),
+    offset: int = Query(default=0, ge=0),
+    status: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+):
     """
-    Read-only endpoint returning bounded in-memory incident history.
+    Retrieve persistent incident history from PostgreSQL (newest first),
+    with optional status/severity filtering and bounded pagination.
 
-    Maximum 100 records, newest first.
-
-    Does NOT expose credentials, database configuration,
-    or internal file paths.
+    Preserves all response keys expected by the React dashboard.
     """
-
-    incidents = get_incident_history(limit=limit)
+    try:
+        incidents, total_count, storage_mode = await asyncio.to_thread(
+            query_incidents,
+            limit=limit,
+            offset=offset,
+            status=status,
+            severity=severity,
+        )
+    except (InvalidIncidentStatusError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return {
         "service": "ecommerce-aiops",
         "incident_count": len(incidents),
-        "max_capacity": 100,
-        "explanation_disclaimer": (
-            "Feature contributions represent reconstruction-error "
-            "contributions from the LSTM Autoencoder, "
-            "not proven causal root causes."
-        ),
+        "total_count": total_count,
+        "limit": limit,
+        "offset": offset,
+        "max_capacity": MAX_INCIDENTS,
+        "storage_mode": storage_mode,
+        "explanation_disclaimer": EXPLANATION_DISCLAIMER,
         "incidents": incidents,
+    }
+
+
+@app.get("/aiops/incidents/{incident_id}", tags=["AIOps"])
+async def aiops_incident_detail(incident_id: str):
+    """
+    Retrieve a single persistent incident and its audit event history.
+    """
+    try:
+        incident = await asyncio.to_thread(get_incident_by_id, incident_id)
+    except InvalidIncidentIdError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IncidentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IncidentDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    return {
+        "service": "ecommerce-aiops",
+        "explanation_disclaimer": EXPLANATION_DISCLAIMER,
+        "incident": incident,
+    }
+
+
+@app.patch("/aiops/incidents/{incident_id}/status", tags=["AIOps"])
+async def aiops_update_incident_status(
+    incident_id: str,
+    payload: IncidentStatusUpdate,
+):
+    """
+    Transition an incident status along the lifecycle:
+    Open -> Acknowledged -> Resolved.
+    Records an immutable audit event in aiops_incident_events.
+    """
+    try:
+        updated = await asyncio.to_thread(
+            update_incident_status,
+            incident_id=incident_id,
+            new_status=payload.status,
+            description=payload.description,
+        )
+    except (InvalidIncidentIdError, InvalidIncidentStatusError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IncidentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidStatusTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IncidentDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    return {
+        "service": "ecommerce-aiops",
+        "message": f"Incident {updated['incident_id']} updated to {updated['status']}",
+        "incident": updated,
     }
 
 

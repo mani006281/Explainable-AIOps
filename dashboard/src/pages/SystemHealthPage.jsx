@@ -100,7 +100,7 @@ export default function SystemHealthPage({ data }) {
             icon="📐"
             value={modelLoaded ? '✓ Loaded' : '—'}
             color={modelLoaded ? 'var(--color-success)' : 'var(--color-text-dim)'}
-            detail="MinMaxScaler (12 normalized HTTP features)"
+            detail="StandardScaler (12 standardized HTTP features)"
           />
           <HealthRow
             label="Anomaly Threshold"
@@ -157,7 +157,7 @@ export default function SystemHealthPage({ data }) {
           <HealthRow
             label="Excluded Paths"
             icon="🚫"
-            value="/aiops/status, /aiops/incidents"
+            value="/health, /health/database, /aiops/status, /aiops/incidents"
             color="var(--color-text-muted)"
             detail="These do not add observations to the rolling window"
           />

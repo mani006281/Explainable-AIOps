@@ -1,5 +1,6 @@
 
 import csv
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,7 @@ from urllib.request import urlopen
 # Configuration
 # --------------------------------------------------
 
-BASE_URL = "http://127.0.0.1:8001"
+BASE_URL = os.getenv("AIOPS_API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_DIR / "data"
@@ -109,7 +110,7 @@ def main():
 
     if not check_server():
         print("\nERROR: The server health check failed.")
-        print("Start FastAPI on port 8001 and try again.")
+        print(f"Start FastAPI at {BASE_URL} and try again.")
         return 1
 
     results = []
