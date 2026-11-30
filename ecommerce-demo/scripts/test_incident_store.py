@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import tempfile
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -238,6 +240,198 @@ def run_tests() -> int:
                 _assert(False, "Explicit detail lookup raises IncidentDatabaseError on DB outage")
             except IncidentDatabaseError:
                 _assert(True, "Explicit detail lookup raises IncidentDatabaseError on DB outage")
+
+            try:
+                asyncio.run(aiops_incident_detail(fb_inc["incident_id"]))
+                _assert(False, "GET detail returns HTTP 503 on DB outage")
+            except HTTPException as exc:
+                _assert(exc.status_code == 503, "GET detail returns HTTP 503 on DB outage")
+
+            try:
+                asyncio.run(
+                    aiops_update_incident_status(
+                        fb_inc["incident_id"],
+                        IncidentStatusUpdate(status="Acknowledged"),
+                    )
+                )
+                _assert(False, "PATCH status returns HTTP 503 on DB outage")
+            except HTTPException as exc:
+                _assert(exc.status_code == 503, "PATCH status returns HTTP 503 on DB outage")
+
+        # 11. Direct Open -> Resolved transition, audit ordering & description persistence
+        print("\n[11] Direct Open -> Resolved lifecycle & audit event ordering")
+        inc_direct = record_incident(
+            path="/orders/",
+            status_code=200,
+            response_time_ms=1900.0,
+            reconstruction_error=0.18,
+            threshold=0.025899,
+            per_feature_errors=SAMPLE_FEATURES,
+        )
+        direct_res = asyncio.run(
+            aiops_update_incident_status(
+                inc_direct["incident_id"],
+                IncidentStatusUpdate(status="Resolved", description="Auto-cleared transient spike"),
+            )
+        )
+        direct_inc = direct_res["incident"]
+        _assert(direct_inc["status"] == "Resolved", "Direct Open -> Resolved transition succeeded")
+        _assert(len(direct_inc["events"]) == 2, "Direct resolution has 2 audit events")
+        _assert(
+            direct_inc["events"][0]["previous_status"] is None
+            and direct_inc["events"][0]["new_status"] == "Open",
+            "Creation event records None -> Open",
+        )
+        _assert(
+            direct_inc["events"][1]["previous_status"] == "Open"
+            and direct_inc["events"][1]["new_status"] == "Resolved",
+            "Resolution event records Open -> Resolved",
+        )
+        _assert(
+            direct_inc["events"][1]["description"] == "Auto-cleared transient spike",
+            "Custom operator description persisted on audit event",
+        )
+        event_ids = [e["event_id"] for e in direct_inc["events"]]
+        _assert(len(set(event_ids)) == 2 and all(eid.startswith("EVT-") for eid in event_ids), "Audit event_ids are unique EVT-* IDs")
+        ts_list = [datetime.fromisoformat(e["event_timestamp"]) for e in direct_inc["events"]]
+        _assert(ts_list[0] <= ts_list[1], "Audit events are ordered chronologically")
+        _assert(
+            datetime.fromisoformat(direct_inc["updated_at"]) >= datetime.fromisoformat(direct_inc["timestamp_utc"]),
+            "updated_at >= timestamp_utc after transition",
+        )
+
+        # 12. Exhaustive invalid transitions & HTTP status mapping via API
+        print("\n[12] Invalid lifecycle transitions & error HTTP status codes")
+        # inc2 is currently Acknowledged (from section 10)
+        for bad_target in ("Open", "Acknowledged"):
+            try:
+                asyncio.run(
+                    aiops_update_incident_status(
+                        inc2["incident_id"],
+                        IncidentStatusUpdate(status=bad_target),
+                    )
+                )
+                _assert(False, f"Transition Acknowledged -> {bad_target} rejected with 409")
+            except HTTPException as exc:
+                _assert(exc.status_code == 409, f"Transition Acknowledged -> {bad_target} returns HTTP 409")
+
+        # inc_direct is currently Resolved (terminal state)
+        for bad_target in ("Acknowledged", "Resolved"):
+            try:
+                asyncio.run(
+                    aiops_update_incident_status(
+                        inc_direct["incident_id"],
+                        IncidentStatusUpdate(status=bad_target),
+                    )
+                )
+                _assert(False, f"Transition Resolved -> {bad_target} rejected with 409")
+            except HTTPException as exc:
+                _assert(exc.status_code == 409, f"Transition Resolved -> {bad_target} returns HTTP 409")
+
+        # Open -> Open rejected
+        try:
+            asyncio.run(
+                aiops_update_incident_status(
+                    inc3["incident_id"],
+                    IncidentStatusUpdate(status="Open"),
+                )
+            )
+            _assert(False, "Transition Open -> Open returns HTTP 409")
+        except HTTPException as exc:
+            _assert(exc.status_code == 409, "Transition Open -> Open returns HTTP 409")
+
+        # Invalid status name via PATCH -> 400
+        try:
+            asyncio.run(
+                aiops_update_incident_status(
+                    inc3["incident_id"],
+                    IncidentStatusUpdate(status="InvalidState"),
+                )
+            )
+            _assert(False, "PATCH invalid status returns HTTP 400")
+        except HTTPException as exc:
+            _assert(exc.status_code == 400, "PATCH invalid status returns HTTP 400")
+
+        # Invalid incident_id format via PATCH -> 400
+        try:
+            asyncio.run(
+                aiops_update_incident_status(
+                    "bad id!",
+                    IncidentStatusUpdate(status="Acknowledged"),
+                )
+            )
+            _assert(False, "PATCH malformed incident_id returns HTTP 400")
+        except HTTPException as exc:
+            _assert(exc.status_code == 400, "PATCH malformed incident_id returns HTTP 400")
+
+        # Nonexistent incident_id via PATCH -> 404
+        try:
+            asyncio.run(
+                aiops_update_incident_status(
+                    "INC-NONEXISTENT99",
+                    IncidentStatusUpdate(status="Acknowledged"),
+                )
+            )
+            _assert(False, "PATCH nonexistent incident_id returns HTTP 404")
+        except HTTPException as exc:
+            _assert(exc.status_code == 404, "PATCH nonexistent incident_id returns HTTP 404")
+
+        # 13. Status & severity filtering on GET /aiops/incidents
+        print("\n[13] Incident listing filters (status & severity)")
+        resolved_list = asyncio.run(aiops_incidents(limit=100, offset=0, status="Resolved", severity=None))
+        _assert(
+            resolved_list["incident_count"] == 2
+            and all(i["status"] == "Resolved" for i in resolved_list["incidents"]),
+            "status='Resolved' filter returns only Resolved incidents",
+        )
+        crit_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity="Critical"))
+        expected_critical_ids = {inc1["incident_id"], inc2["incident_id"], inc_direct["incident_id"]}
+        actual_critical_ids = {i["incident_id"] for i in crit_list["incidents"]}
+        _assert(
+            crit_list["incident_count"] == 3
+            and actual_critical_ids == expected_critical_ids
+            and all(i["severity"] == "Critical" for i in crit_list["incidents"]),
+            "severity='Critical' filter returns all and only Critical incidents",
+        )
+        low_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity="Low"))
+        _assert(
+            low_list["incident_count"] == 1
+            and low_list["incidents"][0]["incident_id"] == inc3["incident_id"]
+            and low_list["incidents"][0]["severity"] == "Low",
+            "severity='Low' filter returns only the Low severity incident",
+        )
+        try:
+            asyncio.run(aiops_incidents(limit=100, offset=0, status="Unknown", severity=None))
+            _assert(False, "Invalid status filter returns HTTP 400")
+        except HTTPException as exc:
+            _assert(exc.status_code == 400, "Invalid status filter returns HTTP 400")
+
+        # 14. Restart persistence simulation (fresh engine pointing to same isolated DB file)
+        print("\n[14] Persistence across simulated engine/server restart")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = Path(tmpdir) / "isolated_restart_test.db"
+            engine_a = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+            configure_incident_store(engine_a)
+            init_incident_store()
+
+            persisted_inc = record_incident(
+                path="/products/",
+                status_code=500,
+                response_time_ms=450.0,
+                reconstruction_error=0.33,
+                threshold=0.025899,
+                per_feature_errors=SAMPLE_FEATURES,
+            )
+            update_incident_status(persisted_inc["incident_id"], "Acknowledged", "Before restart")
+            engine_a.dispose()
+
+            engine_b = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+            configure_incident_store(engine_b)
+            reloaded = get_incident_by_id(persisted_inc["incident_id"])
+            _assert(reloaded["status"] == "Acknowledged", "Incident status persisted across restart")
+            _assert(len(reloaded["events"]) == 2, "Audit events persisted across restart")
+            _assert(reloaded["events"][1]["description"] == "Before restart", "Event description persisted across restart")
+            engine_b.dispose()
 
     finally:
         clear_incident_history()
