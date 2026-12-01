@@ -1,0 +1,1122 @@
+"""
+ecommerce-demo/app/log_ingestion.py
+===================================
+Stage 1 + Stage 2: Persistent structured log storage, log normalization,
+centralized secret/PII redaction, and degraded-mode fallback for the
+Explainable AIOps platform.
+
+Responsibilities:
+* Stage 1:
+  - Bind to the active PostgreSQL engine (or an isolated test engine).
+  - Idempotently initialize AIOps tables (`create_all(..., checkfirst=True)`).
+  - Insert and retrieve structured log records from `aiops_logs`.
+  - Provide a thread-safe bounded in-memory fallback (`deque(maxlen=500)`)
+    when PostgreSQL is unavailable.
+* Stage 2:
+  - Normalize structured JSON, JSON strings, key=value logs, Uvicorn/Python
+    logs, syslog-style logs, and plain-text messages into a consistent schema.
+  - Normalize timestamps to UTC (with documented fallback to current UTC).
+  - Normalize severities to DEBUG, INFO, WARNING, ERROR, CRITICAL.
+  - Redact secrets (passwords, API keys, tokens, Authorization/Bearer, JWTs,
+    cookies, DB URIs) and PII (emails, phones, credit cards) BEFORE persistence.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import threading
+import uuid
+from collections import deque
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from sqlalchemy import func, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
+
+from app.database import engine as default_engine
+from app.incident_models import AiopsBase, AiopsLog
+from app.logging.logger import get_logger
+
+
+logger = get_logger()
+
+MAX_FALLBACK_LOGS: int = 500
+MAX_LOG_QUERY_LIMIT: int = 200
+MAX_BATCH_INGEST_SIZE: int = 100
+MAX_MESSAGE_LENGTH: int = 4096
+
+VALID_LOG_SEVERITIES: tuple[str, ...] = (
+    "DEBUG",
+    "INFO",
+    "WARNING",
+    "ERROR",
+    "CRITICAL",
+)
+
+_SEVERITY_ALIASES: dict[str, str] = {
+    "DEBUG": "DEBUG",
+    "DBG": "DEBUG",
+    "TRACE": "DEBUG",
+    "INFO": "INFO",
+    "INFORMATION": "INFO",
+    "NOTICE": "INFO",
+    "WARN": "WARNING",
+    "WARNING": "WARNING",
+    "ERR": "ERROR",
+    "ERROR": "ERROR",
+    "CRIT": "CRITICAL",
+    "CRITICAL": "CRITICAL",
+    "FATAL": "CRITICAL",
+    "ALERT": "CRITICAL",
+    "EMERG": "CRITICAL",
+    "EMERGENCY": "CRITICAL",
+}
+
+_SYSLOG_SEVERITY_MAP: dict[int, str] = {
+    0: "CRITICAL",  # Emergency
+    1: "CRITICAL",  # Alert
+    2: "CRITICAL",  # Critical
+    3: "ERROR",     # Error
+    4: "WARNING",   # Warning
+    5: "INFO",      # Notice
+    6: "INFO",      # Informational
+    7: "DEBUG",     # Debug
+}
+
+# ---------------------------------------------------------------------------
+# Secret & PII Redaction Rules
+# ---------------------------------------------------------------------------
+
+_SECRET_KEY_TOKENS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "token",
+    "authorization",
+    "set-cookie",
+    "cookie",
+    "session_id",
+    "private_key",
+    "secret_key",
+    "ssn",
+    "credit_card",
+    "card_number",
+    "cvv",
+    "cvc",
+)
+
+_PII_KEY_TOKENS: tuple[str, ...] = (
+    "email",
+    "e-mail",
+    "phone",
+    "phone_number",
+    "mobile",
+)
+
+_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]+\b"
+)
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b((?:authorization\s*[:=]\s*)?(?:bearer|basic))\s+[A-Za-z0-9\-._~+/]+=*"
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)\b(set-cookie|cookie)\s*([:=])\s*[^\r\n]+"
+)
+_DB_URI_CREDS_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^:/@\s]+:[^@\s]+@"
+)
+_KV_SECRET_RE = re.compile(
+    r'(?i)\b(password|passwd|pwd|api_key|apikey|x-api-key|access_token|refresh_token|id_token|auth_token|token|secret|client_secret|secret_key)\s*([:=])\s*(?:"[^"]*"|\'[^\']*\'|.+?(?=\s+[A-Za-z0-9_.-]+\s*[:=]|\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/|[,;\r\n]|$))'
+)
+_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+_CARD_RE = re.compile(
+    r"(?<!\d)(?:\d{4}[-\s]?){3}\d{1,7}(?!\d)"
+)
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+\d{1,3}[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}(?!\d)|(?<!\d)\+\d{1,3}[-.\s]?\d{10}(?!\d)"
+)
+
+# ---------------------------------------------------------------------------
+# Log Line Parsing Patterns
+# ---------------------------------------------------------------------------
+
+_UVICORN_ACCESS_RE = re.compile(
+    r'^(?P<level>[A-Z]+):\s+\S+\s+-\s+"(?P<method>[A-Z]+)\s+(?P<path>\S+)\s+HTTP/[\d.]+"\s+(?P<status>\d{3})\b'
+)
+_PYTHON_LOG_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+"
+    r"(?P<level>[A-Za-z]+)\s+"
+    r"(?:\[(?P<service>[^\]]+)\]\s+)?(?P<msg>.+)$"
+)
+_SYSLOG_RE = re.compile(
+    r"^(?:<(?P<pri>\d{1,3})>)?(?P<ts>[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+"
+    r"(?P<service>[A-Za-z0-9_.-]+)(?:\[\d+\])?:\s*(?P<msg>.+)$"
+)
+_HTTP_INLINE_RE = re.compile(
+    r"\b(?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?P<path>/[^\s\"']*)"
+)
+_STATUS_INLINE_RE = re.compile(r"\bstatus(?:_code)?[=:\s]+(?P<status>[1-5]\d{2})\b", re.IGNORECASE)
+_LATENCY_INLINE_RE = re.compile(
+    r"\b(?:response_time_ms|latency_ms|latency|duration_ms)[=:\s]+(?P<ms>\d+(?:\.\d+)?)\s*(?:ms)?\b",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# Storage State
+# ---------------------------------------------------------------------------
+
+_log_fallback: deque[dict] = deque(maxlen=MAX_FALLBACK_LOGS)
+_fallback_lock = threading.Lock()
+
+_db_lock = threading.Lock()
+_active_engine: Engine = default_engine
+_SessionLocal = sessionmaker(
+    bind=_active_engine,
+    autoflush=False,
+    autocommit=False,
+    expire_on_commit=False,
+)
+_tables_initialized: bool = False
+
+
+def configure_log_store(custom_engine: Optional[Engine] = None) -> None:
+    """
+    Bind the log store to a specific SQLAlchemy Engine.
+
+    Used in tests to run against an isolated in-memory or temporary SQLite
+    database without touching ecommerce_db.
+    """
+    global _active_engine, _SessionLocal, _tables_initialized
+    with _db_lock:
+        _active_engine = custom_engine or default_engine
+        _SessionLocal = sessionmaker(
+            bind=_active_engine,
+            autoflush=False,
+            autocommit=False,
+            expire_on_commit=False,
+        )
+        _tables_initialized = False
+
+
+def init_log_store() -> bool:
+    """
+    Idempotently create missing AIOps tables (`checkfirst=True`).
+    Never executes ALTER, DROP, or DELETE on existing tables.
+    """
+    global _tables_initialized
+    with _db_lock:
+        if _tables_initialized:
+            return True
+        try:
+            AiopsBase.metadata.create_all(bind=_active_engine, checkfirst=True)
+            _tables_initialized = True
+            return True
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Failed to initialize persistent log tables",
+                extra={
+                    "event": "log_ingestion_db_init_error",
+                    "context": {
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                    },
+                },
+            )
+            return False
+
+
+def _ensure_tables_ready() -> bool:
+    if _tables_initialized:
+        return True
+    return init_log_store()
+
+
+def _generate_log_id() -> str:
+    return f"LOG-{uuid.uuid4().hex[:12].upper()}"
+
+
+def _get_storage_backend_name() -> str:
+    """Return the active SQLAlchemy dialect name (e.g. 'postgresql' or 'sqlite')."""
+    return str(_active_engine.dialect.name)
+
+
+def _format_dt(value: Optional[datetime]) -> Optional[str]:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    else:
+        value = value.astimezone(timezone.utc)
+    return value.isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Centralized Sanitization & Secret/PII Redaction
+# ---------------------------------------------------------------------------
+
+def sanitize_log_text(text: str) -> str:
+    """
+    Redact secrets, credentials, tokens, cookies, and PII from free-form text
+    while preserving operational details (paths, methods, status codes, timings).
+    """
+    if not text:
+        return ""
+
+    cleaned = _DB_URI_CREDS_RE.sub(r"\1[REDACTED]@", text)
+    cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
+    cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
+    cleaned = _COOKIE_HEADER_RE.sub(r"\1\2 [REDACTED_COOKIE]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
+    cleaned = _CARD_RE.sub("[REDACTED_CARD]", cleaned)
+    cleaned = _PHONE_RE.sub("[REDACTED_PHONE]", cleaned)
+
+    if len(cleaned) > MAX_MESSAGE_LENGTH:
+        cleaned = cleaned[:MAX_MESSAGE_LENGTH] + "...[TRUNCATED]"
+    return cleaned
+
+
+def _classify_key_sensitivity(key: str) -> Optional[str]:
+    normalized = key.strip().lower().replace("-", "_")
+    for token in _SECRET_KEY_TOKENS:
+        if token in normalized:
+            return "[REDACTED]"
+    for token in _PII_KEY_TOKENS:
+        if token in normalized:
+            return "[REDACTED_PII]"
+    return None
+
+
+def sanitize_value(value: Any, *, _depth: int = 0) -> Any:
+    """Recursively sanitize nested dicts, lists, and strings."""
+    if _depth > 12:
+        return "[TRUNCATED_DEPTH]"
+
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            mask = _classify_key_sensitivity(key_str)
+            if mask is not None:
+                sanitized[key_str] = mask
+            else:
+                sanitized[key_str] = sanitize_value(v, _depth=_depth + 1)
+        return sanitized
+
+    if isinstance(value, list):
+        return [sanitize_value(item, _depth=_depth + 1) for item in value]
+
+    if isinstance(value, tuple):
+        return [sanitize_value(item, _depth=_depth + 1) for item in value]
+
+    if isinstance(value, str):
+        return sanitize_log_text(value)
+
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+
+    return sanitize_log_text(str(value))
+
+
+def sanitize_context(context: Optional[dict]) -> Optional[dict]:
+    """Sanitize a structured context dictionary before persistence."""
+    if context is None:
+        return None
+    if not isinstance(context, dict):
+        return {"value": sanitize_value(context)}
+    return sanitize_value(context)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Log Normalization
+# ---------------------------------------------------------------------------
+
+def normalize_severity(raw_severity: Any) -> str:
+    """Normalize arbitrary severity strings/ints to DEBUG/INFO/WARNING/ERROR/CRITICAL."""
+    if raw_severity is None:
+        return "INFO"
+    if isinstance(raw_severity, int):
+        return _SYSLOG_SEVERITY_MAP.get(raw_severity, "INFO")
+    cleaned = str(raw_severity).strip().upper()
+    return _SEVERITY_ALIASES.get(cleaned, "INFO")
+
+
+def normalize_timestamp(raw_ts: Any) -> datetime:
+    """
+    Parse timestamps into timezone-aware UTC datetime.
+
+    Supports datetime, Unix epoch (int/float), ISO-8601, Python logging
+    (`YYYY-MM-DD HH:MM:SS,mmm`), and syslog (`Mmm DD HH:MM:SS`).
+    Documented fallback: returns current UTC time if missing or unparseable.
+    """
+    if isinstance(raw_ts, datetime):
+        if raw_ts.tzinfo is None:
+            return raw_ts.replace(tzinfo=timezone.utc)
+        return raw_ts.astimezone(timezone.utc)
+
+    if isinstance(raw_ts, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(raw_ts), tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            return datetime.now(timezone.utc)
+
+    if isinstance(raw_ts, str):
+        text = raw_ts.strip()
+        if not text:
+            return datetime.now(timezone.utc)
+
+        # Numeric epoch string
+        try:
+            return datetime.fromtimestamp(float(text), tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            pass
+
+        # Python logging comma milliseconds -> dot
+        iso_candidate = text.replace(",", ".", 1)
+        if iso_candidate.endswith("Z"):
+            iso_candidate = iso_candidate[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(iso_candidate)
+            if parsed.tzinfo is None:
+                return parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except ValueError:
+            pass
+
+        # Syslog timestamp: "Nov 30 21:10:05" (no year)
+        try:
+            current_year = datetime.now(timezone.utc).year
+            parsed = datetime.strptime(f"{current_year} {text}", "%Y %b %d %H:%M:%S")
+            return parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+
+    return datetime.now(timezone.utc)
+
+
+def _safe_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+        return round(num, 3)
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_kv_pairs(line: str) -> dict[str, str]:
+    """Parse key=value pairs from a log line safely."""
+    pairs: dict[str, str] = {}
+    try:
+        tokens = shlex.split(line)
+    except ValueError:
+        tokens = line.split()
+
+    for token in tokens:
+        if "=" in token and not token.startswith("="):
+            k, v = token.split("=", 1)
+            if re.match(r"^[A-Za-z0-9_.-]+$", k):
+                pairs[k] = v
+    return pairs
+
+
+def _normalize_dict_entry(
+    data: dict[str, Any],
+    *,
+    default_source: str,
+    default_service: str,
+) -> dict[str, Any]:
+    raw_ts = (
+        data.get("timestamp_utc")
+        or data.get("timestamp")
+        or data.get("@timestamp")
+        or data.get("ts")
+        or data.get("time")
+    )
+    ts_utc = normalize_timestamp(raw_ts)
+
+    raw_sev = (
+        data.get("severity")
+        or data.get("level")
+        or data.get("lvl")
+        or data.get("loglevel")
+    )
+    severity = normalize_severity(raw_sev)
+
+    source = str(data.get("source") or default_source).strip()[:32] or default_source
+    service = str(
+        data.get("service") or data.get("service_name") or data.get("logger") or default_service
+    ).strip()[:64] or default_service
+    event = data.get("event")
+    event_str = str(event).strip()[:64] if event is not None and str(event).strip() else None
+
+    request_id_raw = (
+        data.get("request_id")
+        or data.get("x-request-id")
+        or data.get("X-Request-ID")
+        or data.get("correlation_id")
+    )
+    request_id = str(request_id_raw).strip()[:64] if request_id_raw else None
+
+    trace_id_raw = data.get("trace_id")
+    trace_id = str(trace_id_raw).strip()[:64] if trace_id_raw else None
+
+    method_raw = data.get("method") or data.get("http_method")
+    method = str(method_raw).strip().upper()[:16] if method_raw else None
+
+    path_raw = data.get("path") or data.get("endpoint") or data.get("url_path") or data.get("route")
+    path = str(path_raw).split("?")[0].strip()[:255] if path_raw else None
+
+    status_code = _safe_int(data.get("status_code") if "status_code" in data else data.get("status"))
+    response_time_ms = _safe_float(
+        data.get("response_time_ms")
+        if "response_time_ms" in data
+        else (data.get("latency_ms") if "latency_ms" in data else data.get("duration_ms"))
+    )
+    error_type_raw = data.get("error_type") or data.get("exception_type")
+    error_type = sanitize_log_text(str(error_type_raw).strip())[:128] if error_type_raw else None
+
+    raw_msg = data.get("message") or data.get("msg") or data.get("detail") or ""
+    message = sanitize_log_text(str(raw_msg)) if raw_msg else (event_str or "Log entry")
+
+    known_keys = {
+        "timestamp_utc", "timestamp", "@timestamp", "ts", "time",
+        "severity", "level", "lvl", "loglevel", "source", "service",
+        "service_name", "logger", "event", "request_id", "x-request-id",
+        "X-Request-ID", "correlation_id", "trace_id", "method", "http_method",
+        "path", "endpoint", "url_path", "route", "status_code", "status",
+        "response_time_ms", "latency_ms", "duration_ms", "error_type",
+        "exception_type", "message", "msg", "detail", "context",
+    }
+
+    ctx: dict[str, Any] = {}
+    if isinstance(data.get("context"), dict):
+        ctx.update(data["context"])
+    for k, v in data.items():
+        if k not in known_keys:
+            ctx[k] = v
+    if trace_id is not None:
+        ctx["trace_id"] = trace_id
+
+    sanitized_ctx = sanitize_context(ctx) if ctx else None
+
+    return {
+        "timestamp_utc": ts_utc,
+        "source": source,
+        "service": service,
+        "severity": severity,
+        "event": event_str,
+        "request_id": request_id,
+        "trace_id": trace_id,
+        "method": method,
+        "path": path,
+        "status_code": status_code,
+        "response_time_ms": response_time_ms,
+        "error_type": error_type,
+        "message": message,
+        "context": sanitized_ctx,
+    }
+
+
+def normalize_log_entry(
+    raw_entry: Any,
+    *,
+    default_source: str = "cloud_api",
+    default_service: str = "ecommerce-demo",
+) -> dict[str, Any]:
+    """
+    Normalize a structured dict, JSON string, key=value string, Uvicorn/Python
+    log line, syslog line, or plain-text message into the canonical schema and
+    redact all secrets/PII before returning.
+    """
+    if isinstance(raw_entry, dict):
+        return _normalize_dict_entry(
+            raw_entry,
+            default_source=default_source,
+            default_service=default_service,
+        )
+
+    raw_text = str(raw_entry or "").strip()
+    if raw_text.startswith("{") and raw_text.endswith("}"):
+        try:
+            parsed_json = json.loads(raw_text)
+            if isinstance(parsed_json, dict):
+                return _normalize_dict_entry(
+                    parsed_json,
+                    default_source=default_source,
+                    default_service=default_service,
+                )
+        except json.JSONDecodeError:
+            pass
+
+    # Uvicorn access log: INFO: 127.0.0.1:54321 - "GET /products/ HTTP/1.1" 200 OK
+    uv_match = _UVICORN_ACCESS_RE.match(raw_text)
+    if uv_match:
+        return _normalize_dict_entry(
+            {
+                "severity": uv_match.group("level"),
+                "service": default_service,
+                "source": default_source,
+                "event": "http_request",
+                "method": uv_match.group("method"),
+                "path": uv_match.group("path"),
+                "status_code": int(uv_match.group("status")),
+                "message": raw_text,
+            },
+            default_source=default_source,
+            default_service=default_service,
+        )
+
+    # Python standard log: "2026-11-30 21:10:05,123 ERROR [svc] message"
+    py_match = _PYTHON_LOG_RE.match(raw_text)
+    if py_match:
+        body = py_match.group("msg")
+        extracted: dict[str, Any] = {
+            "timestamp_utc": py_match.group("ts"),
+            "severity": py_match.group("level"),
+            "service": py_match.group("service") or default_service,
+            "source": default_source,
+            "message": body,
+        }
+        http_m = _HTTP_INLINE_RE.search(body)
+        if http_m:
+            extracted["method"] = http_m.group("method")
+            extracted["path"] = http_m.group("path")
+        status_m = _STATUS_INLINE_RE.search(body)
+        if status_m:
+            extracted["status_code"] = int(status_m.group("status"))
+        lat_m = _LATENCY_INLINE_RE.search(body)
+        if lat_m:
+            extracted["response_time_ms"] = float(lat_m.group("ms"))
+        return _normalize_dict_entry(
+            extracted,
+            default_source=default_source,
+            default_service=default_service,
+        )
+
+    # Syslog-style: "<134>Nov 30 21:10:05 api-gateway[123]: WARNING ..."
+    sys_match = _SYSLOG_RE.match(raw_text)
+    if sys_match:
+        body = sys_match.group("msg")
+        kv = _parse_kv_pairs(body)
+        pri_raw = sys_match.group("pri")
+        sev_hint: Any = kv.get("level") or kv.get("severity")
+        if not sev_hint:
+            first_word = body.split(None, 1)[0].rstrip(":") if body else ""
+            if first_word.upper() in _SEVERITY_ALIASES:
+                sev_hint = first_word
+            elif pri_raw is not None:
+                sev_hint = int(pri_raw) % 8
+
+        protected_syslog_keys = {
+            "timestamp_utc", "timestamp", "@timestamp", "ts", "time",
+            "service", "service_name", "logger", "source", "message", "msg",
+        }
+        safe_kv = {k: v for k, v in kv.items() if k.lower() not in protected_syslog_keys}
+        extracted = {
+            **safe_kv,
+            "timestamp_utc": sys_match.group("ts"),
+            "service": sys_match.group("service"),
+            "severity": sev_hint,
+            "source": default_source,
+            "message": body,
+        }
+        http_m = _HTTP_INLINE_RE.search(body)
+        if http_m and "path" not in extracted:
+            extracted["method"] = http_m.group("method")
+            extracted["path"] = http_m.group("path")
+        return _normalize_dict_entry(
+            extracted,
+            default_source=default_source,
+            default_service=default_service,
+        )
+
+    # key=value log lines
+    kv_pairs = _parse_kv_pairs(raw_text)
+    if len(kv_pairs) >= 2:
+        if "message" not in kv_pairs and "msg" not in kv_pairs:
+            kv_pairs["message"] = raw_text
+        return _normalize_dict_entry(
+            kv_pairs,
+            default_source=default_source,
+            default_service=default_service,
+        )
+
+    # Plain-text fallback
+    plain_data: dict[str, Any] = {
+        "source": default_source,
+        "service": default_service,
+        "message": raw_text or "Empty log message",
+    }
+    first_token = raw_text.split(None, 1)[0].rstrip(":") if raw_text else ""
+    if first_token.upper() in _SEVERITY_ALIASES:
+        plain_data["severity"] = first_token
+    http_m = _HTTP_INLINE_RE.search(raw_text)
+    if http_m:
+        plain_data["method"] = http_m.group("method")
+        plain_data["path"] = http_m.group("path")
+    status_m = _STATUS_INLINE_RE.search(raw_text)
+    if status_m:
+        plain_data["status_code"] = int(status_m.group("status"))
+    lat_m = _LATENCY_INLINE_RE.search(raw_text)
+    if lat_m:
+        plain_data["response_time_ms"] = float(lat_m.group("ms"))
+
+    return _normalize_dict_entry(
+        plain_data,
+        default_source=default_source,
+        default_service=default_service,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Serialization & Persistence
+# ---------------------------------------------------------------------------
+
+def _serialize_log(row: AiopsLog) -> dict:
+    return {
+        "log_id": row.log_id,
+        "timestamp_utc": _format_dt(row.timestamp_utc),
+        "ingested_at": _format_dt(row.ingested_at),
+        "source": row.source,
+        "service": row.service,
+        "severity": row.severity,
+        "event": row.event,
+        "request_id": row.request_id,
+        "method": row.method,
+        "path": row.path,
+        "status_code": row.status_code,
+        "response_time_ms": row.response_time_ms,
+        "error_type": row.error_type,
+        "message": row.message,
+        "context": row.context,
+        "persisted": True,
+        "storage_backend": "postgresql",
+    }
+
+
+def insert_log_record(
+    *,
+    message: str,
+    service: str = "ecommerce-demo",
+    severity: str = "INFO",
+    source: str = "cloud_api",
+    event: Optional[str] = None,
+    request_id: Optional[str] = None,
+    method: Optional[str] = None,
+    path: Optional[str] = None,
+    status_code: Optional[int] = None,
+    response_time_ms: Optional[float] = None,
+    error_type: Optional[str] = None,
+    context: Optional[dict] = None,
+    timestamp_utc: Optional[datetime] = None,
+) -> dict:
+    """
+    Sanitize, normalize, and persist a structured log record into `aiops_logs`.
+
+    Falls back to the bounded in-memory deque (`maxlen=500`) if PostgreSQL
+    is unavailable, marking `persisted=False` and
+    `storage_backend="memory_fallback"`.
+    """
+    now_utc = datetime.now(timezone.utc)
+    event_ts = normalize_timestamp(timestamp_utc) if timestamp_utc is not None else now_utc
+    norm_severity = normalize_severity(severity)
+    clean_message = sanitize_log_text(str(message))
+    clean_context = sanitize_context(context)
+    clean_error_type = sanitize_log_text(str(error_type).strip())[:128] if error_type else None
+    clean_path = str(path).split("?")[0].strip()[:255] if path else None
+    clean_method = str(method).strip().upper()[:16] if method else None
+
+    log_id = _generate_log_id()
+    fallback_record = {
+        "log_id": log_id,
+        "timestamp_utc": event_ts.isoformat(),
+        "ingested_at": now_utc.isoformat(),
+        "source": source,
+        "service": service,
+        "severity": norm_severity,
+        "event": event,
+        "request_id": request_id,
+        "method": clean_method,
+        "path": clean_path,
+        "status_code": status_code,
+        "response_time_ms": response_time_ms,
+        "error_type": clean_error_type,
+        "message": clean_message,
+        "context": clean_context,
+        "persisted": False,
+        "storage_backend": "memory_fallback",
+    }
+
+    if _ensure_tables_ready():
+        try:
+            row = AiopsLog(
+                log_id=log_id,
+                timestamp_utc=event_ts,
+                ingested_at=now_utc,
+                source=source,
+                service=service,
+                severity=norm_severity,
+                event=event,
+                request_id=request_id,
+                method=clean_method,
+                path=clean_path,
+                status_code=status_code,
+                response_time_ms=response_time_ms,
+                error_type=clean_error_type,
+                message=clean_message,
+                context=clean_context,
+            )
+            with _SessionLocal() as session:
+                session.add(row)
+                session.commit()
+                session.refresh(row)
+            return _serialize_log(row)
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Failed to persist log record; using in-memory fallback",
+                extra={
+                    "event": "log_ingestion_db_write_error",
+                    "context": {
+                        "log_id": log_id,
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                    },
+                },
+            )
+
+    with _fallback_lock:
+        _log_fallback.append(fallback_record)
+
+    return fallback_record
+
+
+def ingest_normalized_log(
+    raw_entry: Any,
+    *,
+    default_source: str = "cloud_api",
+    default_service: str = "ecommerce-demo",
+) -> dict:
+    """
+    Normalize, redact, and persist an arbitrary raw log entry (dict or string).
+    """
+    normalized = normalize_log_entry(
+        raw_entry,
+        default_source=default_source,
+        default_service=default_service,
+    )
+    return insert_log_record(
+        message=normalized["message"],
+        service=normalized["service"],
+        severity=normalized["severity"],
+        source=normalized["source"],
+        event=normalized["event"],
+        request_id=normalized["request_id"],
+        method=normalized["method"],
+        path=normalized["path"],
+        status_code=normalized["status_code"],
+        response_time_ms=normalized["response_time_ms"],
+        error_type=normalized["error_type"],
+        context=normalized["context"],
+        timestamp_utc=normalized["timestamp_utc"],
+    )
+
+
+def _build_orm_and_fallback(
+    normalized: dict[str, Any],
+    *,
+    log_id: str,
+    ingested_at: datetime,
+) -> tuple[AiopsLog, dict[str, Any]]:
+    row = AiopsLog(
+        log_id=log_id,
+        timestamp_utc=normalized["timestamp_utc"],
+        ingested_at=ingested_at,
+        source=normalized["source"],
+        service=normalized["service"],
+        severity=normalized["severity"],
+        event=normalized["event"],
+        request_id=normalized["request_id"],
+        method=normalized["method"],
+        path=normalized["path"],
+        status_code=normalized["status_code"],
+        response_time_ms=normalized["response_time_ms"],
+        error_type=normalized["error_type"],
+        message=normalized["message"],
+        context=normalized["context"],
+    )
+    fallback = {
+        "log_id": log_id,
+        "timestamp_utc": normalized["timestamp_utc"].isoformat(),
+        "ingested_at": ingested_at.isoformat(),
+        "source": normalized["source"],
+        "service": normalized["service"],
+        "severity": normalized["severity"],
+        "event": normalized["event"],
+        "request_id": normalized["request_id"],
+        "method": normalized["method"],
+        "path": normalized["path"],
+        "status_code": normalized["status_code"],
+        "response_time_ms": normalized["response_time_ms"],
+        "error_type": normalized["error_type"],
+        "message": normalized["message"],
+        "context": normalized["context"],
+        "persisted": False,
+        "storage_backend": "memory_fallback",
+    }
+    return row, fallback
+
+
+def ingest_log_batch(
+    entries: list[Any],
+    *,
+    default_source: str = "cloud_api",
+    default_service: str = "ecommerce-demo",
+) -> dict[str, Any]:
+    """
+    Normalize, redact, and persist a batch of 1..100 log entries.
+
+    Transaction & Retry Semantics:
+    * Assigns one unique `log_id` per accepted entry before DB writes.
+    * Executes one atomic batch transaction (`session.add_all()` + `commit()`).
+    * Rolls back completely if the batch fails.
+    * On `OperationalError` (DB outage), does NOT retry per-record; routes all
+      accepted records to the bounded `deque(maxlen=500)` fallback.
+    * On record-level `(IntegrityError, DataError)`, retries each record
+      individually using its same `log_id` (zero duplicates).
+    """
+    if not isinstance(entries, list):
+        raise ValueError("Batch entries must be a list.")
+    received = len(entries)
+    if received == 0:
+        raise ValueError("Batch must contain at least 1 log entry.")
+    if received > MAX_BATCH_INGEST_SIZE:
+        raise ValueError(f"Batch size {received} exceeds maximum of {MAX_BATCH_INGEST_SIZE}.")
+
+    now_utc = datetime.now(timezone.utc)
+    prepared_items: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+    failed_count = 0
+
+    for entry in entries:
+        if not isinstance(entry, (dict, str)):
+            failed_count += 1
+            continue
+        if isinstance(entry, str) and not entry.strip():
+            failed_count += 1
+            continue
+        if isinstance(entry, dict) and not entry:
+            failed_count += 1
+            continue
+
+        try:
+            normalized = normalize_log_entry(
+                entry,
+                default_source=default_source,
+                default_service=default_service,
+            )
+            log_id = _generate_log_id()
+            _, fallback_dict = _build_orm_and_fallback(
+                normalized, log_id=log_id, ingested_at=now_utc
+            )
+            prepared_items.append((normalized, log_id, fallback_dict))
+        except Exception:
+            failed_count += 1
+
+    accepted = len(prepared_items)
+    log_ids = [item[1] for item in prepared_items]
+
+    if accepted == 0:
+        return {
+            "received": received,
+            "accepted": 0,
+            "persisted": 0,
+            "failed": failed_count,
+            "storage_backend": _get_storage_backend_name(),
+            "log_ids": [],
+        }
+
+    if _ensure_tables_ready():
+        orm_rows = [
+            _build_orm_and_fallback(norm, log_id=lid, ingested_at=now_utc)[0]
+            for norm, lid, _ in prepared_items
+        ]
+        try:
+            with _SessionLocal() as session:
+                session.add_all(orm_rows)
+                session.commit()
+            return {
+                "received": received,
+                "accepted": accepted,
+                "persisted": accepted,
+                "failed": failed_count,
+                "storage_backend": _get_storage_backend_name(),
+                "log_ids": log_ids,
+            }
+        except OperationalError as exc:
+            logger.error(
+                "AIOps: Database unavailable during batch log ingestion; using memory fallback",
+                extra={
+                    "event": "log_ingestion_db_write_error",
+                    "context": {
+                        "batch_size": accepted,
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                    },
+                },
+            )
+        except (IntegrityError, DataError) as exc:
+            logger.warning(
+                "AIOps: Record-level error in batch log ingestion; retrying individually after rollback",
+                extra={
+                    "event": "log_ingestion_batch_retry",
+                    "context": {
+                        "batch_size": accepted,
+                        "error_type": type(exc).__name__,
+                    },
+                },
+            )
+            persisted_count = 0
+            used_fallback = False
+            stored_log_ids: list[str] = []
+            for norm, lid, fb_dict in prepared_items:
+                item_row, _ = _build_orm_and_fallback(norm, log_id=lid, ingested_at=now_utc)
+                try:
+                    with _SessionLocal() as item_session:
+                        item_session.add(item_row)
+                        item_session.commit()
+                    persisted_count += 1
+                    stored_log_ids.append(lid)
+                except (IntegrityError, DataError):
+                    failed_count += 1
+                except OperationalError:
+                    used_fallback = True
+                    with _fallback_lock:
+                        _log_fallback.append(fb_dict)
+                    stored_log_ids.append(lid)
+                except SQLAlchemyError:
+                    failed_count += 1
+
+            backend_label = (
+                _get_storage_backend_name()
+                if persisted_count > 0
+                else ("memory_fallback" if used_fallback else _get_storage_backend_name())
+            )
+            return {
+                "received": received,
+                "accepted": accepted,
+                "persisted": persisted_count,
+                "failed": failed_count,
+                "storage_backend": backend_label,
+                "log_ids": stored_log_ids,
+            }
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Unexpected DB error during batch log ingestion; using memory fallback",
+                extra={
+                    "event": "log_ingestion_db_write_error",
+                    "context": {
+                        "batch_size": accepted,
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                    },
+                },
+            )
+
+    with _fallback_lock:
+        for _, _, fb_dict in prepared_items:
+            _log_fallback.append(fb_dict)
+
+    return {
+        "received": received,
+        "accepted": accepted,
+        "persisted": 0,
+        "failed": failed_count,
+        "storage_backend": "memory_fallback",
+        "log_ids": log_ids,
+    }
+
+
+def fetch_logs(
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[list[dict], int, str]:
+    """
+    Retrieve logs newest-first from `aiops_logs` with bounded pagination.
+
+    Returns `(records, total_count, storage_mode)`.
+    Falls back to the in-memory deque if PostgreSQL is unreachable.
+    """
+    clamped_limit = max(1, min(int(limit), MAX_LOG_QUERY_LIMIT))
+    safe_offset = max(0, int(offset))
+
+    if _ensure_tables_ready():
+        try:
+            with _SessionLocal() as session:
+                total_count = int(
+                    session.execute(select(func.count()).select_from(AiopsLog)).scalar_one()
+                )
+                rows = (
+                    session.execute(
+                        select(AiopsLog)
+                        .order_by(AiopsLog.timestamp_utc.desc(), AiopsLog.id.desc())
+                        .offset(safe_offset)
+                        .limit(clamped_limit)
+                    )
+                    .scalars()
+                    .all()
+                )
+                return ([_serialize_log(r) for r in rows], total_count, "postgresql")
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Failed to query logs from PostgreSQL; using in-memory fallback",
+                extra={
+                    "event": "log_ingestion_db_read_error",
+                    "context": {
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                    },
+                },
+            )
+
+    with _fallback_lock:
+        records = list(reversed(_log_fallback))
+
+    return (
+        records[safe_offset : safe_offset + clamped_limit],
+        len(records),
+        "memory_fallback",
+    )
+
+
+def get_log_fallback_count() -> int:
+    """Return number of log records currently held in the fallback deque."""
+    with _fallback_lock:
+        return len(_log_fallback)
+
+
+def clear_log_fallback() -> None:
+    """Clear the in-memory fallback buffer (for test isolation)."""
+    with _fallback_lock:
+        _log_fallback.clear()

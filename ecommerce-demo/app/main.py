@@ -1,13 +1,16 @@
 import asyncio
+import json
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.database import test_database_connection
 from app.logging.logger import get_logger
@@ -33,6 +36,14 @@ from app.incident_store import (
     update_incident_status,
 )
 
+from app.log_ingestion import (
+    MAX_BATCH_INGEST_SIZE,
+    ingest_log_batch,
+    init_log_store,
+    sanitize_log_text,
+    sanitize_value,
+)
+
 from app.routes.products import router as products_router
 from app.routes.users import router as users_router
 from app.routes.orders import router as orders_router
@@ -44,6 +55,7 @@ from app.routes.payments import router as payments_router
 async def lifespan(_app: FastAPI):
     """Safely initialize only the AIOps persistent tables on startup."""
     await asyncio.to_thread(init_incident_store)
+    await asyncio.to_thread(init_log_store)
     yield
 
 
@@ -162,6 +174,8 @@ async def request_logging_middleware(
             "/health/database",
             "/aiops/status",
             "/aiops/incidents",
+            "/aiops/logs",
+            "/aiops/logs/ingest",
         }
 
         if (
@@ -252,8 +266,38 @@ async def request_logging_middleware(
 
 
 # ---------------------------------------------------------
-# Global Exception Handler
+# Validation & Global Exception Handlers
 # ---------------------------------------------------------
+
+def _sanitize_validation_errors(errors: Any) -> list[dict]:
+    """
+    Sanitize Pydantic / FastAPI validation errors so sensitive values
+    (passwords, tokens, JWTs, cookies, PII) are never echoed in 422 responses,
+    while preserving FastAPI's standard validation error structure.
+    """
+    sanitized_list: list[dict] = []
+    for err in errors:
+        item = dict(err)
+        if "input" in item:
+            item["input"] = sanitize_value(item["input"])
+        if "ctx" in item:
+            item["ctx"] = sanitize_value(item["ctx"])
+        if "msg" in item:
+            item["msg"] = sanitize_log_text(str(item["msg"]))
+        sanitized_list.append(jsonable_encoder(item))
+    return sanitized_list
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    _request: Request,
+    exc: RequestValidationError,
+):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _sanitize_validation_errors(exc.errors())},
+    )
+
 
 @app.exception_handler(Exception)
 async def global_exception_handler(
@@ -472,6 +516,169 @@ async def aiops_update_incident_status(
         "service": "ecommerce-aiops",
         "message": f"Incident {updated['incident_id']} updated to {updated['status']}",
         "incident": updated,
+    }
+
+
+# ---------------------------------------------------------
+# AIOps Structured Log Ingestion Endpoint (Stage 3)
+# ---------------------------------------------------------
+
+MAX_LOG_INGEST_BODY_BYTES: int = 512 * 1024  # 512 KB
+
+
+class LogEntryInput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    timestamp_utc: Optional[Union[str, int, float]] = None
+    timestamp: Optional[Union[str, int, float]] = None
+    source: Optional[str] = Field(default=None, max_length=32)
+    service: Optional[str] = Field(default=None, max_length=64)
+    severity: Optional[Union[str, int]] = None
+    level: Optional[Union[str, int]] = None
+    event: Optional[str] = Field(default=None, max_length=64)
+    request_id: Optional[str] = Field(default=None, max_length=64)
+    trace_id: Optional[str] = Field(default=None, max_length=64)
+    method: Optional[str] = Field(default=None, max_length=16)
+    path: Optional[str] = Field(default=None, max_length=255)
+    status_code: Optional[int] = Field(default=None, ge=100, le=599)
+    status: Optional[int] = Field(default=None, ge=100, le=599)
+    response_time_ms: Optional[float] = Field(default=None, ge=0.0)
+    latency_ms: Optional[float] = Field(default=None, ge=0.0)
+    error_type: Optional[str] = Field(default=None, max_length=128)
+    message: Optional[str] = Field(default=None, max_length=8192)
+    msg: Optional[str] = Field(default=None, max_length=8192)
+    detail: Optional[str] = Field(default=None, max_length=8192)
+    context: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _ensure_non_empty_content(self) -> "LogEntryInput":
+        has_msg = any(
+            isinstance(v, str) and v.strip()
+            for v in (self.message, self.msg, self.detail, self.event)
+        )
+        if not has_msg:
+            raise ValueError("Log entry must include a non-empty message or event.")
+        return self
+
+
+class LogSingleWrapperInput(BaseModel):
+    log: Union[LogEntryInput, str]
+
+    @model_validator(mode="after")
+    def _ensure_non_empty_string(self) -> "LogSingleWrapperInput":
+        if isinstance(self.log, str) and not self.log.strip():
+            raise ValueError("Log entry string must not be empty.")
+        return self
+
+
+class LogBatchInput(BaseModel):
+    logs: list[Union[LogEntryInput, str]] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_BATCH_INGEST_SIZE,
+    )
+
+    @model_validator(mode="after")
+    def _ensure_non_empty_strings(self) -> "LogBatchInput":
+        for item in self.logs:
+            if isinstance(item, str) and not item.strip():
+                raise ValueError("Log entry strings in batch must not be empty.")
+        return self
+
+
+async def _read_bounded_json_body(request: Request) -> Any:
+    """
+    Enforce MAX_LOG_INGEST_BODY_BYTES (512 KB) via Content-Length and
+    streaming byte counting BEFORE JSON parsing.
+    """
+    content_length_hdr = request.headers.get("content-length")
+    if content_length_hdr is not None:
+        try:
+            declared_length = int(content_length_hdr)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+        if declared_length < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        if declared_length > MAX_LOG_INGEST_BODY_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Request payload too large. Maximum size is 512 KB.",
+            )
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total_bytes += len(chunk)
+        if total_bytes > MAX_LOG_INGEST_BODY_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Request payload too large. Maximum size is 512 KB.",
+            )
+        chunks.append(chunk)
+
+    raw_bytes = b"".join(chunks)
+    if not raw_bytes.strip():
+        raise HTTPException(status_code=400, detail="Request body must not be empty.")
+
+    try:
+        return json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Malformed JSON payload.") from exc
+
+
+@app.post("/aiops/logs/ingest", tags=["AIOps"])
+async def aiops_ingest_logs(request: Request):
+    """
+    Ingest one structured/raw log or a batch of up to 100 logs.
+
+    Supports:
+    * Direct single-log JSON object
+    * {"log": {...} | "..."}
+    * {"logs": [{...} | "...", ...]} (1..100 entries)
+    """
+    payload = await _read_bounded_json_body(request)
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=422,
+            detail=[{
+                "loc": ["body"],
+                "msg": "Request body must be a JSON object.",
+                "type": "dict_type",
+            }],
+        )
+
+    try:
+        if "logs" in payload:
+            validated_batch = LogBatchInput.model_validate(payload)
+            raw_entries = list(payload["logs"])
+            _ = validated_batch
+        elif "log" in payload:
+            validated_single = LogSingleWrapperInput.model_validate(payload)
+            raw_entries = [payload["log"]]
+            _ = validated_single
+        else:
+            validated_direct = LogEntryInput.model_validate(payload)
+            raw_entries = [payload]
+            _ = validated_direct
+    except ValidationError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_validation_errors(exc.errors())},
+        )
+
+    result = await asyncio.to_thread(ingest_log_batch, raw_entries)
+
+    return {
+        "service": "ecommerce-aiops",
+        "received": result["received"],
+        "accepted": result["accepted"],
+        "persisted": result["persisted"],
+        "failed": result["failed"],
+        "storage_backend": result["storage_backend"],
+        "log_ids": result["log_ids"],
     }
 
 

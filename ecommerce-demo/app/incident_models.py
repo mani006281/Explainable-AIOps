@@ -27,6 +27,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -104,4 +105,91 @@ class AiopsIncidentEvent(AiopsBase):
     incident: Mapped[AiopsIncident] = relationship(
         "AiopsIncident",
         back_populates="events",
+    )
+
+
+class AiopsLog(AiopsBase):
+    """Persistent structured log record for cloud and application observability."""
+
+    __tablename__ = "aiops_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    log_id: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+    timestamp_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    ingested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="cloud_api")
+    service: Mapped[str] = mapped_column(String(64), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    event: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    method: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    response_time_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    error_type: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    context: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    __table_args__ = (
+        Index("ix_aiops_logs_timestamp_utc", "timestamp_utc"),
+        Index("ix_aiops_logs_severity", "severity"),
+        Index("ix_aiops_logs_service", "service"),
+        Index("ix_aiops_logs_path", "path"),
+        Index("ix_aiops_logs_ts_severity", "timestamp_utc", "severity"),
+        Index("ix_aiops_logs_service_ts", "service", "timestamp_utc"),
+        Index("ix_aiops_logs_path_ts", "path", "timestamp_utc"),
+    )
+
+
+class AiopsIncidentRequest(AiopsBase):
+    """Backward-compatible mapping between incidents and HTTP request_ids."""
+
+    __tablename__ = "aiops_incident_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    incident_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("aiops_incidents.incident_id", ondelete="RESTRICT"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class AiopsIncidentLogLink(AiopsBase):
+    """Persisted correlation links between incidents and structured logs."""
+
+    __tablename__ = "aiops_incident_log_links"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    incident_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("aiops_incidents.incident_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    log_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("aiops_logs.log_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    correlation_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    correlation_score: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+    __table_args__ = (
+        UniqueConstraint("incident_id", "log_id", name="uq_aiops_incident_log_link"),
     )
