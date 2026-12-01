@@ -29,16 +29,22 @@ import shlex
 import threading
 import uuid
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from app.database import engine as default_engine
-from app.incident_models import AiopsBase, AiopsLog
+from app.incident_models import (
+    AiopsBase,
+    AiopsIncident,
+    AiopsIncidentLogLink,
+    AiopsIncidentRequest,
+    AiopsLog,
+)
 from app.logging.logger import get_logger
 
 
@@ -48,6 +54,14 @@ MAX_FALLBACK_LOGS: int = 500
 MAX_LOG_QUERY_LIMIT: int = 200
 MAX_BATCH_INGEST_SIZE: int = 100
 MAX_MESSAGE_LENGTH: int = 4096
+MAX_CORRELATION_WINDOW_SECONDS: int = 3600
+
+_INCIDENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+
+CORRELATION_DISCLAIMER: str = (
+    "Correlated logs represent request-ID, endpoint, or temporal associations "
+    "for investigation guidance, NOT proven causal root causes."
+)
 
 VALID_LOG_SEVERITIES: tuple[str, ...] = (
     "DEBUG",
@@ -1120,3 +1134,207 @@ def clear_log_fallback() -> None:
     """Clear the in-memory fallback buffer (for test isolation)."""
     with _fallback_lock:
         _log_fallback.clear()
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: Incident-to-Log Correlation
+# ---------------------------------------------------------------------------
+
+def _normalize_utc_dt(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def correlate_logs_for_incident(
+    incident_id: str,
+    *,
+    window_seconds: int = 30,
+    limit: int = 50,
+    persist_links: bool = True,
+) -> dict[str, Any]:
+    """
+    Correlate structured logs (`aiops_logs`) with an incident (`aiops_incidents`).
+
+    Correlation tiers:
+    1. `exact_request_id` (deterministic, score=1.0, is_heuristic=False)
+       using `aiops_incident_requests`.
+    2. `endpoint_time_window` (heuristic, score=0.50..0.85, is_heuristic=True)
+       matching `incident.path` within +/- `window_seconds`.
+    3. `error_proximity` (heuristic, score=0.25..0.60, is_heuristic=True)
+       matching ERROR/CRITICAL logs within +/- `window_seconds`.
+
+    Prevents duplicate `aiops_incident_log_links` rows and includes an explicit
+    non-causal disclaimer.
+    """
+    cleaned_id = str(incident_id or "").strip()
+    if not _INCIDENT_ID_PATTERN.match(cleaned_id):
+        raise ValueError(
+            "Invalid incident_id format. Expected 3-64 alphanumeric, '-' or '_' characters."
+        )
+
+    if isinstance(window_seconds, bool) or not isinstance(window_seconds, int):
+        raise ValueError("window_seconds must be an integer.")
+    if not (1 <= window_seconds <= MAX_CORRELATION_WINDOW_SECONDS):
+        raise ValueError(
+            f"window_seconds must be between 1 and {MAX_CORRELATION_WINDOW_SECONDS}."
+        )
+
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer.")
+    if not (1 <= limit <= MAX_LOG_QUERY_LIMIT):
+        raise ValueError(f"limit must be between 1 and {MAX_LOG_QUERY_LIMIT}.")
+
+    if not _ensure_tables_ready():
+        return {
+            "incident_id": cleaned_id,
+            "request_id": None,
+            "window_seconds": window_seconds,
+            "correlated_count": 0,
+            "links_persisted": 0,
+            "storage_backend": "memory_fallback",
+            "correlation_disclaimer": CORRELATION_DISCLAIMER,
+            "correlated_logs": [],
+        }
+
+    try:
+        with _SessionLocal() as session:
+            incident_row = session.execute(
+                select(AiopsIncident).where(AiopsIncident.incident_id == cleaned_id)
+            ).scalar_one_or_none()
+
+            if incident_row is None:
+                raise LookupError(f"Incident '{cleaned_id}' not found.")
+
+            req_map = session.execute(
+                select(AiopsIncidentRequest).where(
+                    AiopsIncidentRequest.incident_id == cleaned_id
+                )
+            ).scalar_one_or_none()
+            mapped_request_id = req_map.request_id if req_map is not None else None
+
+            incident_ts = _normalize_utc_dt(incident_row.timestamp_utc)
+            window_start = incident_ts - timedelta(seconds=window_seconds)
+            window_end = incident_ts + timedelta(seconds=window_seconds)
+
+            conditions = [
+                (AiopsLog.path == incident_row.path)
+                & (AiopsLog.timestamp_utc >= window_start)
+                & (AiopsLog.timestamp_utc <= window_end),
+                (AiopsLog.severity.in_(("ERROR", "CRITICAL")))
+                & (AiopsLog.timestamp_utc >= window_start)
+                & (AiopsLog.timestamp_utc <= window_end),
+            ]
+            if mapped_request_id is not None:
+                conditions.append(AiopsLog.request_id == mapped_request_id)
+
+            candidate_rows = (
+                session.execute(select(AiopsLog).where(or_(*conditions)))
+                .scalars()
+                .all()
+            )
+
+            best_matches: dict[str, dict[str, Any]] = {}
+            for log_row in candidate_rows:
+                log_ts = _normalize_utc_dt(log_row.timestamp_utc)
+                delta_sec = abs((log_ts - incident_ts).total_seconds())
+
+                if mapped_request_id is not None and log_row.request_id == mapped_request_id:
+                    corr_type = "exact_request_id"
+                    corr_score = 1.0
+                    is_heuristic = False
+                    confidence_label = "Exact Request Match"
+                elif log_row.path == incident_row.path and delta_sec <= window_seconds:
+                    corr_type = "endpoint_time_window"
+                    corr_score = round(0.50 + 0.35 * max(0.0, 1.0 - (delta_sec / window_seconds)), 4)
+                    is_heuristic = True
+                    confidence_label = "Heuristic Endpoint & Time Match"
+                elif log_row.severity in ("ERROR", "CRITICAL") and delta_sec <= window_seconds:
+                    corr_type = "error_proximity"
+                    corr_score = round(0.25 + 0.35 * max(0.0, 1.0 - (delta_sec / window_seconds)), 4)
+                    is_heuristic = True
+                    confidence_label = "Heuristic Error Proximity"
+                else:
+                    continue
+
+                existing = best_matches.get(log_row.log_id)
+                if existing is None or corr_score > existing["correlation_score"]:
+                    entry = _serialize_log(log_row)
+                    entry["correlation_type"] = corr_type
+                    entry["correlation_score"] = corr_score
+                    entry["is_heuristic"] = is_heuristic
+                    entry["confidence_label"] = confidence_label
+                    best_matches[log_row.log_id] = entry
+
+            ranked = sorted(
+                best_matches.values(),
+                key=lambda item: (item["correlation_score"], item["timestamp_utc"]),
+                reverse=True,
+            )[:limit]
+
+            links_persisted = 0
+            if persist_links and ranked:
+                existing_log_ids = set(
+                    session.execute(
+                        select(AiopsIncidentLogLink.log_id).where(
+                            AiopsIncidentLogLink.incident_id == cleaned_id
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                now_utc = datetime.now(timezone.utc)
+                new_links = [
+                    AiopsIncidentLogLink(
+                        incident_id=cleaned_id,
+                        log_id=item["log_id"],
+                        correlation_type=item["correlation_type"],
+                        correlation_score=item["correlation_score"],
+                        created_at=now_utc,
+                    )
+                    for item in ranked
+                    if item["log_id"] not in existing_log_ids
+                ]
+                if new_links:
+                    try:
+                        session.add_all(new_links)
+                        session.commit()
+                        links_persisted = len(new_links)
+                    except IntegrityError:
+                        session.rollback()
+
+            return {
+                "incident_id": cleaned_id,
+                "request_id": mapped_request_id,
+                "window_seconds": window_seconds,
+                "correlated_count": len(ranked),
+                "links_persisted": links_persisted,
+                "storage_backend": _get_storage_backend_name(),
+                "correlation_disclaimer": CORRELATION_DISCLAIMER,
+                "correlated_logs": ranked,
+            }
+
+    except LookupError:
+        raise
+    except OperationalError as exc:
+        logger.error(
+            "AIOps: Database unavailable during incident-log correlation",
+            extra={
+                "event": "log_correlation_db_error",
+                "context": {
+                    "incident_id": cleaned_id,
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc),
+                },
+            },
+        )
+        return {
+            "incident_id": cleaned_id,
+            "request_id": None,
+            "window_seconds": window_seconds,
+            "correlated_count": 0,
+            "links_persisted": 0,
+            "storage_backend": "memory_fallback",
+            "correlation_disclaimer": CORRELATION_DISCLAIMER,
+            "correlated_logs": [],
+        }

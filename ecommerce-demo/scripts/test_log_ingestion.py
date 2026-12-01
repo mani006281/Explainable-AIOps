@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, event, inspect
+from fastapi import HTTPException
+from sqlalchemy import create_engine, event, inspect, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -36,11 +38,18 @@ from app.incident_models import (
     AiopsIncidentLogLink,
     AiopsIncidentRequest,
 )
+from app.logging.logger import (
+    JsonFormatter,
+    get_request_id,
+    reset_request_id,
+    set_request_id,
+)
 from app.main import app as fastapi_app
 
 
 _passed = 0
 _failed = 0
+_failed_names: list[str] = []
 
 
 def _assert(condition: bool, name: str, detail: str = "") -> None:
@@ -50,7 +59,9 @@ def _assert(condition: bool, name: str, detail: str = "") -> None:
         print(f"  [PASS] {name}")
     else:
         _failed += 1
-        print(f"  [FAIL] {name}" + (f" -- {detail}" if detail else ""))
+        msg = f"{name}" + (f" -- {detail}" if detail else "")
+        _failed_names.append(msg)
+        print(f"  [FAIL] {msg}")
 
 
 def _new_isolated_sqlite_engine():
@@ -75,7 +86,8 @@ async def _asgi_request(
     body: bytes = b"",
     headers: dict[str, str] | None = None,
     chunk_size: int = 65536,
-) -> tuple[int, dict]:
+    raise_server_exceptions: bool = True,
+) -> tuple[int, dict, dict[str, str]]:
     """Invoke the real FastAPI ASGI app in-process without needing httpx."""
     raw_headers = [(b"host", b"testserver"), (b"content-type", b"application/json")]
     if headers:
@@ -107,18 +119,30 @@ async def _asgi_request(
             return {"type": "http.request", "body": b"", "more_body": False}
 
     status_code = 500
+    response_started = False
+    resp_headers: dict[str, str] = {}
     resp_chunks: list[bytes] = []
 
     async def send(message):
-        nonlocal status_code
+        nonlocal status_code, response_started, resp_headers
         if message["type"] == "http.response.start":
+            response_started = True
             status_code = message["status"]
+            resp_headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in message.get("headers", [])
+            }
         elif message["type"] == "http.response.body":
             resp_chunks.append(message.get("body", b""))
 
-    await fastapi_app(scope, receive, send)
+    try:
+        await fastapi_app(scope, receive, send)
+    except Exception:
+        if raise_server_exceptions or not response_started:
+            raise
+
     raw_resp = b"".join(resp_chunks).decode("utf-8")
-    return status_code, json.loads(raw_resp) if raw_resp else {}
+    return status_code, json.loads(raw_resp) if raw_resp else {}, resp_headers
 
 
 def _call_api(
@@ -132,7 +156,29 @@ def _call_api(
     body = raw_body if raw_body is not None else (
         json.dumps(payload).encode("utf-8") if payload is not None else b""
     )
-    return asyncio.run(_asgi_request(method, path, body=body, headers=headers, chunk_size=chunk_size))
+    status_code, data, _ = asyncio.run(
+        _asgi_request(method, path, body=body, headers=headers, chunk_size=chunk_size)
+    )
+    return status_code, data
+
+
+def _call_api_with_headers(
+    method: str,
+    path: str,
+    payload: object | None = None,
+    headers: dict[str, str] | None = None,
+    raise_server_exceptions: bool = True,
+) -> tuple[int, dict, dict[str, str]]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    return asyncio.run(
+        _asgi_request(
+            method,
+            path,
+            body=body,
+            headers=headers,
+            raise_server_exceptions=raise_server_exceptions,
+        )
+    )
 
 
 def run_tests() -> int:
@@ -741,14 +787,258 @@ def run_tests() -> int:
             "Existing /health and /aiops/status endpoints remain operational",
         )
 
+        # ------------------------------------------------------------------
+        # STAGE 4 TESTS: Request ID Propagation & Incident Correlation
+        # ------------------------------------------------------------------
+
+        # 16. Request ID generation, validation, response header & ContextVar reset
+        print("\n[16] X-Request-ID generation, validation, and response header propagation")
+        st_missing, _, hdrs_missing = _call_api_with_headers("GET", "/health")
+        gen_id = hdrs_missing.get("x-request-id", "")
+        _assert(
+            st_missing == 200 and gen_id.startswith("req-") and len(gen_id) == 20,
+            "Missing X-Request-ID generates safe req-* header",
+        )
+        _assert(get_request_id() is None, "ContextVar reset to None after request")
+
+        st_valid, _, hdrs_valid = _call_api_with_headers(
+            "GET",
+            "/health",
+            headers={"X-Request-ID": "client-trace_01.ok"},
+        )
+        _assert(
+            st_valid == 200 and hdrs_valid.get("x-request-id") == "client-trace_01.ok",
+            "Valid incoming X-Request-ID preserved in response header",
+        )
+
+        for bad_id in ("bad id with spaces", "x" * 65, "abc"):
+            _, _, hdrs_bad = _call_api_with_headers(
+                "GET",
+                "/health",
+                headers={"X-Request-ID": bad_id},
+            )
+            _assert(
+                hdrs_bad.get("x-request-id", "").startswith("req-")
+                and hdrs_bad.get("x-request-id") != bad_id,
+                f"Invalid X-Request-ID rejected and replaced ({bad_id[:12]!r})",
+            )
+
+        # 17. HTTP 500 unhandled exception propagation & ContextVar cleanup
+        print("\n[17] HTTP 500 unhandled exception X-Request-ID propagation")
+        with patch("app.main.test_database_connection", side_effect=RuntimeError("simulated 500")):
+            st_500, body_500, hdrs_500 = _call_api_with_headers(
+                "GET",
+                "/health/database",
+                headers={"X-Request-ID": "req-err-500-trace"},
+                raise_server_exceptions=False,
+            )
+        _assert(
+            st_500 == 500
+            and body_500.get("detail") == "Internal server error"
+            and hdrs_500.get("x-request-id") == "req-err-500-trace",
+            "HTTP 500 response preserves structure and includes X-Request-ID",
+        )
+        _assert(get_request_id() is None, "ContextVar reset even after HTTP 500 exception")
+
+        # 18. Concurrent request isolation & JsonFormatter propagation
+        print("\n[18] Concurrent request isolation & structured log request_id")
+        async def _run_concurrent():
+            tasks = [
+                _asgi_request("GET", "/health", headers={"X-Request-ID": f"conc-req-{i}"})
+                for i in range(5)
+            ]
+            return await asyncio.gather(*tasks)
+
+        conc_results = asyncio.run(_run_concurrent())
+        conc_ok = all(
+            st == 200 and hdrs.get("x-request-id") == f"conc-req-{i}"
+            for i, (st, _, hdrs) in enumerate(conc_results)
+        )
+        _assert(conc_ok, "Concurrent requests retain isolated X-Request-ID headers")
+
+        fmt = JsonFormatter()
+        tok = set_request_id("req-logger-ctx-42")
+        try:
+            rec = logging.LogRecord(
+                name="ecommerce-demo",
+                level=logging.INFO,
+                pathname=__file__,
+                lineno=1,
+                msg="Test structured log",
+                args=(),
+                exc_info=None,
+            )
+            formatted_json = json.loads(fmt.format(rec))
+            _assert(
+                formatted_json.get("request_id") == "req-logger-ctx-42",
+                "JsonFormatter automatically includes active ContextVar request_id",
+            )
+        finally:
+            reset_request_id(tok)
+
+        # 19. Ingested log request_id preservation & incident-to-request/log correlation
+        print("\n[19] Incident-request mapping & exact/heuristic log correlation")
+        corr_engine = _new_isolated_sqlite_engine()
+        log_ingestion.configure_log_store(corr_engine)
+        incident_store.configure_incident_store(corr_engine)
+        log_ingestion.clear_log_fallback()
+        incident_store.clear_incident_history()
+        incident_store.init_incident_store()
+        log_ingestion.init_log_store()
+
+        try:
+            corr_req_id = "req-corr-incident-99"
+            corr_inc = incident_store.record_incident(
+                path="/orders/",
+                status_code=500,
+                response_time_ms=2100.0,
+                reconstruction_error=0.35,
+                threshold=0.025899,
+                per_feature_errors=[{"feature": "response_time_ms", "mse": 0.31}],
+                request_id=corr_req_id,
+            )
+            _assert(corr_inc.get("request_id") == corr_req_id, "record_incident persists request_id")
+
+            with sessionmaker(bind=corr_engine)() as sess:
+                mapped_row = sess.execute(
+                    select(AiopsIncidentRequest).where(
+                        AiopsIncidentRequest.incident_id == corr_inc["incident_id"]
+                    )
+                ).scalar_one_or_none()
+                _assert(
+                    mapped_row is not None and mapped_row.request_id == corr_req_id,
+                    "AiopsIncidentRequest row persisted in same transaction",
+                )
+
+            inc_dt = datetime.fromisoformat(corr_inc["timestamp_utc"])
+            # Exact request_id match
+            st_ing_corr, resp_ing_corr = _call_api(
+                "POST",
+                "/aiops/logs/ingest",
+                payload={
+                    "logs": [
+                        {
+                            "timestamp_utc": (inc_dt - timedelta(seconds=1)).isoformat(),
+                            "service": "orders-service",
+                            "severity": "ERROR",
+                            "request_id": corr_req_id,
+                            "path": "/orders/",
+                            "status_code": 500,
+                            "message": "Exact request_id DB failure",
+                        },
+                        {
+                            "timestamp_utc": (inc_dt - timedelta(seconds=4)).isoformat(),
+                            "service": "orders-service",
+                            "severity": "WARNING",
+                            "request_id": "req-other-user",
+                            "path": "/orders/",
+                            "message": "Same endpoint within time window",
+                        },
+                        {
+                            "timestamp_utc": (inc_dt + timedelta(seconds=5)).isoformat(),
+                            "service": "payments-service",
+                            "severity": "CRITICAL",
+                            "path": "/payments/",
+                            "message": "Nearby critical error",
+                        },
+                        {
+                            "timestamp_utc": (inc_dt - timedelta(seconds=180)).isoformat(),
+                            "service": "payments-service",
+                            "severity": "ERROR",
+                            "path": "/payments/",
+                            "message": "Old error outside window",
+                        },
+                    ]
+                },
+            )
+            _assert(st_ing_corr == 200 and resp_ing_corr["persisted"] == 4, "Ingested 4 correlation test logs")
+
+            corr_result = log_ingestion.correlate_logs_for_incident(
+                corr_inc["incident_id"],
+                window_seconds=30,
+                limit=50,
+                persist_links=True,
+            )
+            corr_logs = corr_result["correlated_logs"]
+            _assert(
+                corr_result["correlated_count"] == 3
+                and corr_result["links_persisted"] == 3
+                and corr_result["request_id"] == corr_req_id
+                and "NOT proven causal root causes" in corr_result["correlation_disclaimer"],
+                "correlate_logs_for_incident() returns 3 matches, excludes out-of-window log, includes disclaimer",
+            )
+            _assert(
+                corr_logs[0]["correlation_type"] == "exact_request_id"
+                and corr_logs[0]["correlation_score"] == 1.0
+                and corr_logs[0]["is_heuristic"] is False
+                and corr_logs[1]["correlation_type"] == "endpoint_time_window"
+                and corr_logs[1]["is_heuristic"] is True
+                and corr_logs[2]["correlation_type"] == "error_proximity"
+                and corr_logs[2]["is_heuristic"] is True,
+                "Correlation ranks deterministic exact_request_id ahead of heuristic matches",
+            )
+
+            # 20. Duplicate correlation prevention, validation, and DB outage behavior
+            print("\n[20] Duplicate link prevention, validation & DB outage correlation")
+            corr_again = log_ingestion.correlate_logs_for_incident(
+                corr_inc["incident_id"],
+                window_seconds=30,
+                limit=50,
+                persist_links=True,
+            )
+            with sessionmaker(bind=corr_engine)() as sess:
+                link_count = len(
+                    sess.execute(
+                        select(AiopsIncidentLogLink).where(
+                            AiopsIncidentLogLink.incident_id == corr_inc["incident_id"]
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            _assert(
+                corr_again["links_persisted"] == 0 and link_count == 3,
+                "Repeated correlation does not create duplicate AiopsIncidentLogLink rows",
+            )
+
+            try:
+                log_ingestion.correlate_logs_for_incident(corr_inc["incident_id"], window_seconds=0)
+                _assert(False, "window_seconds=0 rejected")
+            except ValueError:
+                _assert(True, "window_seconds=0 rejected with ValueError")
+
+            try:
+                log_ingestion.correlate_logs_for_incident("INC-MISSING999")
+                _assert(False, "Missing incident raises LookupError")
+            except LookupError:
+                _assert(True, "Missing incident raises LookupError")
+
+            with patch(
+                "app.log_ingestion._SessionLocal",
+                side_effect=OperationalError("stmt", {}, Exception("db down")),
+            ):
+                corr_outage = log_ingestion.correlate_logs_for_incident(corr_inc["incident_id"])
+                _assert(
+                    corr_outage["storage_backend"] == "memory_fallback"
+                    and corr_outage["correlated_count"] == 0,
+                    "DB outage during correlation degrades safely without crashing",
+                )
+        finally:
+            corr_engine.dispose()
+
     finally:
         log_ingestion.clear_log_fallback()
         incident_store.clear_incident_history()
         log_ingestion.configure_log_store(None)
         incident_store.configure_incident_store(None)
+        test_engine.dispose()
 
     print("\n" + "=" * 66)
     print(f"  RESULT: {_passed} passed, {_failed} failed")
+    if _failed_names:
+        print("  FAILED ASSERTIONS:")
+        for failed_item in _failed_names:
+            print(f"    - {failed_item}")
     print("=" * 66)
     return 0 if _failed == 0 else 1
 

@@ -1,7 +1,9 @@
+import contextvars
 import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 
 LOG_DIR = Path(__file__).resolve().parents[2] / "logs"
@@ -9,10 +11,31 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 LOG_FILE = LOG_DIR / "ecommerce.log"
 
+_request_id_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "aiops_request_id",
+    default=None,
+)
+
+
+def get_request_id() -> Optional[str]:
+    """Return the active request_id from the current execution context."""
+    return _request_id_var.get()
+
+
+def set_request_id(request_id: Optional[str]) -> contextvars.Token:
+    """Bind request_id to the current execution context and return a reset token."""
+    return _request_id_var.set(request_id)
+
+
+def reset_request_id(token: contextvars.Token) -> None:
+    """Restore the previous request_id context using the given token."""
+    _request_id_var.reset(token)
+
 
 class JsonFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
+        active_request_id = getattr(record, "request_id", None) or get_request_id()
         log_data = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
@@ -22,6 +45,7 @@ class JsonFormatter(logging.Formatter):
                 "event",
                 "application_event",
             ),
+            "request_id": active_request_id,
             "method": getattr(record, "method", None),
             "path": getattr(record, "path", None),
             "status_code": getattr(

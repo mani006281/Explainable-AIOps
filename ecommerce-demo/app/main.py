@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Optional, Union
 
@@ -13,7 +15,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.database import test_database_connection
-from app.logging.logger import get_logger
+from app.logging.logger import (
+    get_logger,
+    get_request_id,
+    reset_request_id,
+    set_request_id,
+)
 
 from app.anomaly_detection import (
     AnomalyResult,
@@ -131,6 +138,22 @@ def _format_anomaly_result(result: AnomalyResult) -> dict:
 # HTTP Request Logging & AIOps Middleware
 # ---------------------------------------------------------
 
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
+
+
+def _resolve_request_id(request: Request) -> str:
+    """
+    Accept a valid incoming X-Request-ID header (^[A-Za-z0-9._-]{4,64}$)
+    or generate a safe server-side request ID. Prevents CRLF/header injection.
+    """
+    raw = request.headers.get("x-request-id")
+    if raw is not None:
+        cleaned = raw.strip()
+        if _REQUEST_ID_PATTERN.match(cleaned):
+            return cleaned
+    return f"req-{uuid.uuid4().hex[:16]}"
+
+
 @app.middleware("http")
 async def request_logging_middleware(
     request: Request,
@@ -140,129 +163,137 @@ async def request_logging_middleware(
 
     start_time = time.perf_counter()
     status_code = 500
+    req_id = _resolve_request_id(request)
+    request.state.request_id = req_id
+    req_token = set_request_id(req_id)
 
     try:
         response = await call_next(request)
 
         status_code = response.status_code
+        response.headers["X-Request-ID"] = req_id
 
         return response
 
     finally:
-        response_time_ms = round(
-            (time.perf_counter() - start_time) * 1000,
-            2,
-        )
+        try:
+            response_time_ms = round(
+                (time.perf_counter() - start_time) * 1000,
+                2,
+            )
 
-        logger.info(
-            "HTTP request completed",
-            extra={
-                "event": "http_request",
-                "method": request.method,
-                "path": request.url.path,
-                "status_code": status_code,
-                "response_time_ms": response_time_ms,
-            },
-        )
+            logger.info(
+                "HTTP request completed",
+                extra={
+                    "event": "http_request",
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": status_code,
+                    "response_time_ms": response_time_ms,
+                },
+            )
 
-        # Exclude internal monitoring requests from anomaly observations.
-        # Dashboard polling must not contaminate e-commerce traffic windows.
-        req_path = request.url.path.rstrip("/") or "/"
+            # Exclude internal monitoring requests from anomaly observations.
+            # Dashboard polling must not contaminate e-commerce traffic windows.
+            req_path = request.url.path.rstrip("/") or "/"
 
-        EXCLUDED_OBSERVATION_PATHS = {
-            "/health",
-            "/health/database",
-            "/aiops/status",
-            "/aiops/incidents",
-            "/aiops/logs",
-            "/aiops/logs/ingest",
-        }
+            EXCLUDED_OBSERVATION_PATHS = {
+                "/health",
+                "/health/database",
+                "/aiops/status",
+                "/aiops/incidents",
+                "/aiops/logs",
+                "/aiops/logs/ingest",
+            }
 
-        if (
-            request.method != "OPTIONS"
-            and req_path not in EXCLUDED_OBSERVATION_PATHS
-        ):
-            try:
-                # Offload to worker thread so TensorFlow inference
-                # does not block the asyncio event loop.
+            if (
+                request.method != "OPTIONS"
+                and req_path not in EXCLUDED_OBSERVATION_PATHS
+            ):
+                try:
+                    # Offload to worker thread so TensorFlow inference
+                    # does not block the asyncio event loop.
 
-                detection_result = await asyncio.to_thread(
-                    record_observation,
-                    request.url.path,
-                    status_code,
-                    response_time_ms,
-                )
-
-                _latest_detection_result = _format_anomaly_result(
-                    detection_result
-                )
-
-                if detection_result.is_anomaly:
-
-                    logger.warning(
-                        "AIOps: Anomaly detected in HTTP request",
-                        extra={
-                            "event": "anomaly_detected",
-                            "method": request.method,
-                            "path": request.url.path,
-                            "status_code": status_code,
-                            "response_time_ms": response_time_ms,
-                            "reconstruction_error": (
-                                detection_result.reconstruction_error
-                            ),
-                            "threshold": detection_result.threshold,
-                            "top_contributor": (
-                                detection_result.per_feature_errors[0]
-                                if detection_result.per_feature_errors
-                                else None
-                            ),
-                        },
+                    detection_result = await asyncio.to_thread(
+                        record_observation,
+                        request.url.path,
+                        status_code,
+                        response_time_ms,
                     )
 
-                    # Record incident in persistent PostgreSQL store (with safe fallback).
+                    _latest_detection_result = _format_anomaly_result(
+                        detection_result
+                    )
 
-                    try:
-                        await asyncio.to_thread(
-                            record_incident,
-                            path=request.url.path,
-                            status_code=status_code,
-                            response_time_ms=response_time_ms,
-                            reconstruction_error=(
-                                detection_result.reconstruction_error
-                            ),
-                            threshold=detection_result.threshold,
-                            per_feature_errors=(
-                                detection_result.per_feature_errors
-                            ),
-                        )
+                    if detection_result.is_anomaly:
 
-                    except Exception as inc_exc:
-
-                        # Incident recording failure must never
-                        # break the HTTP response.
-
-                        logger.error(
-                            "AIOps: Failed to record incident in history",
+                        logger.warning(
+                            "AIOps: Anomaly detected in HTTP request",
                             extra={
-                                "event": "incident_record_error",
-                                "error_type": type(inc_exc).__name__,
-                                "error_message": str(inc_exc),
+                                "event": "anomaly_detected",
+                                "method": request.method,
+                                "path": request.url.path,
+                                "status_code": status_code,
+                                "response_time_ms": response_time_ms,
+                                "reconstruction_error": (
+                                    detection_result.reconstruction_error
+                                ),
+                                "threshold": detection_result.threshold,
+                                "top_contributor": (
+                                    detection_result.per_feature_errors[0]
+                                    if detection_result.per_feature_errors
+                                    else None
+                                ),
                             },
                         )
 
-            except Exception as exc:
+                        # Record incident in persistent PostgreSQL store (with safe fallback).
 
-                # Anomaly detection failures must never
-                # fail an HTTP request.
+                        try:
+                            await asyncio.to_thread(
+                                record_incident,
+                                path=request.url.path,
+                                status_code=status_code,
+                                response_time_ms=response_time_ms,
+                                reconstruction_error=(
+                                    detection_result.reconstruction_error
+                                ),
+                                threshold=detection_result.threshold,
+                                per_feature_errors=(
+                                    detection_result.per_feature_errors
+                                ),
+                                request_id=req_id,
+                            )
 
-                logger.error(
-                    "AIOps: Anomaly detection middleware processing error",
-                    extra={
-                        "event": "anomaly_detection_error",
-                        "error_type": type(exc).__name__,
-                        "error_message": str(exc),
-                    },
-                )
+                        except Exception as inc_exc:
+
+                            # Incident recording failure must never
+                            # break the HTTP response.
+
+                            logger.error(
+                                "AIOps: Failed to record incident in history",
+                                extra={
+                                    "event": "incident_record_error",
+                                    "error_type": type(inc_exc).__name__,
+                                    "error_message": str(inc_exc),
+                                },
+                            )
+
+                except Exception as exc:
+
+                    # Anomaly detection failures must never
+                    # fail an HTTP request.
+
+                    logger.error(
+                        "AIOps: Anomaly detection middleware processing error",
+                        extra={
+                            "event": "anomaly_detection_error",
+                            "error_type": type(exc).__name__,
+                            "error_message": str(exc),
+                        },
+                    )
+        finally:
+            reset_request_id(req_token)
 
 
 # ---------------------------------------------------------
@@ -290,12 +321,15 @@ def _sanitize_validation_errors(errors: Any) -> list[dict]:
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
-    _request: Request,
+    request: Request,
     exc: RequestValidationError,
 ):
+    req_id = getattr(request.state, "request_id", None) or get_request_id()
+    headers = {"X-Request-ID": req_id} if req_id else None
     return JSONResponse(
         status_code=422,
         content={"detail": _sanitize_validation_errors(exc.errors())},
+        headers=headers,
     )
 
 
@@ -304,11 +338,14 @@ async def global_exception_handler(
     request: Request,
     exc: Exception,
 ):
+    req_id = getattr(request.state, "request_id", None) or get_request_id()
+    headers = {"X-Request-ID": req_id} if req_id else None
 
     logger.exception(
         "Unhandled application error",
         extra={
             "event": "application_error",
+            "request_id": req_id,
             "context": {
                 "method": request.method,
                 "path": request.url.path,
@@ -323,6 +360,7 @@ async def global_exception_handler(
         content={
             "detail": "Internal server error",
         },
+        headers=headers,
     )
 
 

@@ -35,7 +35,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload, sessionmaker
 
 from app.database import engine as default_engine
-from app.incident_models import AiopsBase, AiopsIncident, AiopsIncidentEvent
+from app.incident_models import (
+    AiopsBase,
+    AiopsIncident,
+    AiopsIncidentEvent,
+    AiopsIncidentRequest,
+)
 from app.logging.logger import get_logger
 
 
@@ -52,6 +57,17 @@ ALLOWED_STATUS_TRANSITIONS: dict[str, set[str]] = {
 }
 
 _INCIDENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
+
+
+def _sanitize_optional_request_id(request_id: Optional[str]) -> Optional[str]:
+    """Validate optional request_id against ^[A-Za-z0-9._-]{4,64}$."""
+    if request_id is None:
+        return None
+    cleaned = str(request_id).strip()
+    if _REQUEST_ID_PATTERN.match(cleaned):
+        return cleaned
+    return None
 
 EXPLANATION_TEXT: str = (
     "Top contributing features ordered by per-feature reconstruction error. "
@@ -307,6 +323,7 @@ def create_incident_record(
     threshold: float,
     per_feature_errors: Optional[list[dict]] = None,
     severity: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> dict:
     """
     Build a sanitized, explainable incident record dictionary.
@@ -318,6 +335,7 @@ def create_incident_record(
     recon_err = round(float(reconstruction_error), 6)
     thresh = round(float(threshold), 6)
     now_utc = datetime.now(timezone.utc)
+    clean_req_id = _sanitize_optional_request_id(request_id)
 
     computed_severity = (
         severity
@@ -341,6 +359,7 @@ def create_incident_record(
         "top_contributing_features": top_three,
         "rca_summary": None,
         "response_action": None,
+        "request_id": clean_req_id,
         "explanation": EXPLANATION_TEXT,
         "persisted": False,
         "storage_backend": "memory_fallback",
@@ -359,10 +378,12 @@ def record_incident(
     threshold: float,
     per_feature_errors: Optional[list[dict]] = None,
     severity: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> dict:
     """
     Create and persist an anomaly incident in PostgreSQL (`aiops_incidents`)
-    along with an initial `incident_created` audit event.
+    along with an initial `incident_created` audit event and optional
+    `aiops_incident_requests` mapping.
 
     If PostgreSQL is unavailable, logs the failure and stores the record in
     the bounded in-memory fallback deque (`persisted=False`,
@@ -376,6 +397,7 @@ def record_incident(
         threshold=threshold,
         per_feature_errors=per_feature_errors,
         severity=severity,
+        request_id=request_id,
     )
 
     if _ensure_tables_ready():
@@ -415,10 +437,21 @@ def record_incident(
                 session.add(incident_row)
                 session.flush()
                 session.add(event_row)
+                if record["request_id"] is not None:
+                    session.add(
+                        AiopsIncidentRequest(
+                            incident_id=record["incident_id"],
+                            request_id=record["request_id"],
+                            created_at=now_dt,
+                        )
+                    )
                 session.commit()
                 session.refresh(incident_row)
 
-            return _serialize_incident(incident_row)
+            serialized = _serialize_incident(incident_row)
+            if record["request_id"] is not None:
+                serialized["request_id"] = record["request_id"]
+            return serialized
 
         except SQLAlchemyError as exc:
             logger.error(
