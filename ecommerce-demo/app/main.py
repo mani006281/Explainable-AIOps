@@ -44,9 +44,17 @@ from app.incident_store import (
 )
 
 from app.log_ingestion import (
+    DEFAULT_LOG_QUERY_LIMIT,
+    LogDatabaseError,
     MAX_BATCH_INGEST_SIZE,
+    MAX_CORRELATION_WINDOW_SECONDS,
+    MAX_LOG_QUERY_LIMIT,
+    MAX_LOG_QUERY_OFFSET,
+    MAX_SEARCH_QUERY_LENGTH,
+    get_incident_logs,
     ingest_log_batch,
     init_log_store,
+    query_logs,
     sanitize_log_text,
     sanitize_value,
 )
@@ -200,15 +208,16 @@ async def request_logging_middleware(
             EXCLUDED_OBSERVATION_PATHS = {
                 "/health",
                 "/health/database",
-                "/aiops/status",
-                "/aiops/incidents",
-                "/aiops/logs",
-                "/aiops/logs/ingest",
             }
+            is_monitoring_path = (
+                req_path in EXCLUDED_OBSERVATION_PATHS
+                or req_path == "/aiops"
+                or req_path.startswith("/aiops/")
+            )
 
             if (
                 request.method != "OPTIONS"
-                and req_path not in EXCLUDED_OBSERVATION_PATHS
+                and not is_monitoring_path
             ):
                 try:
                     # Offload to worker thread so TensorFlow inference
@@ -557,6 +566,53 @@ async def aiops_update_incident_status(
     }
 
 
+@app.get("/aiops/incidents/{incident_id}/logs", tags=["AIOps"])
+async def aiops_incident_logs(
+    incident_id: str,
+    correlation_type: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+    window_seconds: int = Query(
+        default=30,
+        ge=1,
+        le=MAX_CORRELATION_WINDOW_SECONDS,
+    ),
+    limit: int = Query(
+        default=DEFAULT_LOG_QUERY_LIMIT,
+        ge=1,
+        le=MAX_LOG_QUERY_LIMIT,
+    ),
+    offset: int = Query(default=0, ge=0, le=MAX_LOG_QUERY_OFFSET),
+):
+    """
+    Retrieve correlated structured logs associated with a specific incident.
+
+    Reuses persisted correlation records (`aiops_incident_log_links`) unless
+    `refresh=True` or no links exist yet, and includes explicit non-causal
+    correlation metadata and disclaimer.
+    """
+    try:
+        result = await asyncio.to_thread(
+            get_incident_logs,
+            incident_id,
+            correlation_type=correlation_type,
+            refresh=refresh,
+            window_seconds=window_seconds,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LogDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    return {
+        "service": "ecommerce-aiops",
+        **result,
+    }
+
+
 # ---------------------------------------------------------
 # AIOps Structured Log Ingestion Endpoint (Stage 3)
 # ---------------------------------------------------------
@@ -717,6 +773,56 @@ async def aiops_ingest_logs(request: Request):
         "failed": result["failed"],
         "storage_backend": result["storage_backend"],
         "log_ids": result["log_ids"],
+    }
+
+
+# ---------------------------------------------------------
+# AIOps Log Search & Filter Endpoint (Stage 5)
+# ---------------------------------------------------------
+
+@app.get("/aiops/logs", tags=["AIOps"])
+async def aiops_search_logs(
+    q: Optional[str] = Query(default=None, max_length=MAX_SEARCH_QUERY_LENGTH),
+    severity: Optional[str] = Query(default=None),
+    service: Optional[str] = Query(default=None, max_length=64),
+    endpoint: Optional[str] = Query(default=None, max_length=255),
+    request_id: Optional[str] = Query(default=None, max_length=64),
+    start_time: Optional[str] = Query(default=None, max_length=64),
+    end_time: Optional[str] = Query(default=None, max_length=64),
+    sort_by: str = Query(default="timestamp_utc"),
+    sort_order: str = Query(default="desc"),
+    limit: int = Query(
+        default=DEFAULT_LOG_QUERY_LIMIT,
+        ge=1,
+        le=MAX_LOG_QUERY_LIMIT,
+    ),
+    offset: int = Query(default=0, ge=0, le=MAX_LOG_QUERY_OFFSET),
+):
+    """
+    Search, filter, sort, and paginate structured logs from `aiops_logs`
+    (with safe `memory_fallback` degradation when PostgreSQL is unavailable).
+    """
+    try:
+        result = await asyncio.to_thread(
+            query_logs,
+            q=q,
+            severity=severity,
+            service=service,
+            endpoint=endpoint,
+            request_id=request_id,
+            start_time=start_time,
+            end_time=end_time,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "service": "ecommerce-aiops",
+        **result,
     }
 
 

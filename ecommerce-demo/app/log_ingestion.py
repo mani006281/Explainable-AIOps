@@ -32,7 +32,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
@@ -52,16 +52,27 @@ logger = get_logger()
 
 MAX_FALLBACK_LOGS: int = 500
 MAX_LOG_QUERY_LIMIT: int = 200
+DEFAULT_LOG_QUERY_LIMIT: int = 50
+MAX_LOG_QUERY_OFFSET: int = 10000
+MAX_SEARCH_QUERY_LENGTH: int = 256
 MAX_BATCH_INGEST_SIZE: int = 100
 MAX_MESSAGE_LENGTH: int = 4096
 MAX_CORRELATION_WINDOW_SECONDS: int = 3600
 
 _INCIDENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+_QUERY_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 CORRELATION_DISCLAIMER: str = (
     "Correlated logs represent request-ID, endpoint, or temporal associations "
     "for investigation guidance, NOT proven causal root causes."
 )
+
+CORRELATION_METADATA: dict[str, tuple[bool, str]] = {
+    "exact_request_id": (False, "Exact Request Match"),
+    "endpoint_time_window": (True, "Heuristic Endpoint & Time Match"),
+    "error_proximity": (True, "Heuristic Error Proximity"),
+}
+VALID_CORRELATION_TYPES: tuple[str, ...] = tuple(CORRELATION_METADATA.keys())
 
 VALID_LOG_SEVERITIES: tuple[str, ...] = (
     "DEBUG",
@@ -70,6 +81,28 @@ VALID_LOG_SEVERITIES: tuple[str, ...] = (
     "ERROR",
     "CRITICAL",
 )
+
+_LOG_SEVERITY_RANK: dict[str, int] = {
+    "DEBUG": 1,
+    "INFO": 2,
+    "WARNING": 3,
+    "ERROR": 4,
+    "CRITICAL": 5,
+}
+
+VALID_SORT_FIELDS: tuple[str, ...] = (
+    "timestamp_utc",
+    "ingested_at",
+    "severity",
+    "service",
+    "status_code",
+    "response_time_ms",
+)
+VALID_SORT_ORDERS: tuple[str, ...] = ("asc", "desc")
+
+
+class LogDatabaseError(RuntimeError):
+    """Raised when the persistent log store cannot complete an explicit lookup."""
 
 _SEVERITY_ALIASES: dict[str, str] = {
     "DEBUG": "DEBUG",
@@ -1137,13 +1170,540 @@ def clear_log_fallback() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Stage 4: Incident-to-Log Correlation
+# Stage 4 & Stage 5: Correlation Metadata & Log Search/Query Repository
 # ---------------------------------------------------------------------------
 
 def _normalize_utc_dt(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _escape_like_pattern(value: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcards (\\, %, _) for literal substring matching."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _validate_search_keyword(q: Optional[str]) -> Optional[str]:
+    if q is None:
+        return None
+    cleaned = str(q).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_SEARCH_QUERY_LENGTH:
+        raise ValueError(
+            f"Search query 'q' must not exceed {MAX_SEARCH_QUERY_LENGTH} characters."
+        )
+    return cleaned
+
+
+def validate_log_severity_filter(severity: Optional[str]) -> Optional[str]:
+    """Strictly validate severity query filter against VALID_LOG_SEVERITIES."""
+    if severity is None:
+        return None
+    cleaned = str(severity).strip().upper()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_LOG_SEVERITIES:
+        raise ValueError(
+            f"Invalid severity '{cleaned}'. Allowed values: {', '.join(VALID_LOG_SEVERITIES)}."
+        )
+    return cleaned
+
+
+def _validate_service_filter(service: Optional[str]) -> Optional[str]:
+    if service is None:
+        return None
+    cleaned = str(service).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 64:
+        raise ValueError("service filter must not exceed 64 characters.")
+    return cleaned
+
+
+def _validate_endpoint_filter(endpoint: Optional[str]) -> Optional[str]:
+    if endpoint is None:
+        return None
+    cleaned = str(endpoint).split("?")[0].strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 255:
+        raise ValueError("endpoint filter must not exceed 255 characters.")
+    return cleaned
+
+
+def validate_request_id_filter(request_id: Optional[str]) -> Optional[str]:
+    """Validate optional request_id query filter."""
+    if request_id is None:
+        return None
+    cleaned = str(request_id).strip()
+    if not cleaned:
+        return None
+    if not _QUERY_REQUEST_ID_PATTERN.match(cleaned):
+        raise ValueError(
+            "Invalid request_id format. Expected 1-64 alphanumeric, '.', '_' or '-' characters."
+        )
+    return cleaned
+
+
+def parse_iso_utc_timestamp(
+    raw_ts: Optional[str],
+    *,
+    param_name: str = "timestamp",
+) -> Optional[datetime]:
+    """
+    Strictly parse an ISO-8601 timestamp string into a timezone-aware UTC datetime.
+    Rejects malformed values with ValueError instead of falling back to now().
+    """
+    if raw_ts is None:
+        return None
+    text = str(raw_ts).strip()
+    if not text:
+        return None
+    if len(text) > 64:
+        raise ValueError(f"Invalid {param_name} format.")
+
+    iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(iso_candidate)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid {param_name} '{text}'. Expected an ISO-8601 timestamp."
+        ) from exc
+
+    return _normalize_utc_dt(parsed)
+
+
+def validate_sort_params(
+    sort_by: Optional[str] = "timestamp_utc",
+    sort_order: Optional[str] = "desc",
+) -> tuple[str, str]:
+    """Validate sort_by and sort_order against explicit allowlists."""
+    cleaned_field = str(sort_by or "timestamp_utc").strip()
+    if cleaned_field not in VALID_SORT_FIELDS:
+        raise ValueError(
+            f"Invalid sort_by '{cleaned_field}'. Allowed values: {', '.join(VALID_SORT_FIELDS)}."
+        )
+    cleaned_order = str(sort_order or "desc").strip().lower()
+    if cleaned_order not in VALID_SORT_ORDERS:
+        raise ValueError(
+            f"Invalid sort_order '{cleaned_order}'. Allowed values: {', '.join(VALID_SORT_ORDERS)}."
+        )
+    return cleaned_field, cleaned_order
+
+
+def validate_pagination_params(limit: int, offset: int) -> tuple[int, int]:
+    """Validate bounded limit and offset pagination arguments."""
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer.")
+    if not (1 <= limit <= MAX_LOG_QUERY_LIMIT):
+        raise ValueError(f"limit must be between 1 and {MAX_LOG_QUERY_LIMIT}.")
+
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise ValueError("offset must be an integer.")
+    if not (0 <= offset <= MAX_LOG_QUERY_OFFSET):
+        raise ValueError(f"offset must be between 0 and {MAX_LOG_QUERY_OFFSET}.")
+
+    return limit, offset
+
+
+def validate_correlation_type_filter(correlation_type: Optional[str]) -> Optional[str]:
+    """Validate optional correlation_type filter."""
+    if correlation_type is None:
+        return None
+    cleaned = str(correlation_type).strip()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_CORRELATION_TYPES:
+        raise ValueError(
+            f"Invalid correlation_type '{cleaned}'. Allowed values: {', '.join(VALID_CORRELATION_TYPES)}."
+        )
+    return cleaned
+
+
+def _get_correlation_metadata(correlation_type: str) -> tuple[bool, str]:
+    return CORRELATION_METADATA.get(
+        correlation_type,
+        (True, "Heuristic Correlation"),
+    )
+
+
+def _parse_fallback_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return _normalize_utc_dt(value)
+    parsed = parse_iso_utc_timestamp(str(value or ""), param_name="fallback_timestamp")
+    return parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _query_fallback_logs(
+    *,
+    q: Optional[str],
+    severity: Optional[str],
+    service: Optional[str],
+    endpoint: Optional[str],
+    request_id: Optional[str],
+    start_dt: Optional[datetime],
+    end_dt: Optional[datetime],
+    sort_by: str,
+    sort_order: str,
+    limit: int,
+    offset: int,
+) -> tuple[list[dict], int]:
+    """Apply identical filtering, sorting, and pagination to `_log_fallback`."""
+    with _fallback_lock:
+        snapshot = list(enumerate(_log_fallback))
+
+    q_lower = q.lower() if q is not None else None
+    matched: list[tuple[int, dict]] = []
+
+    for seq_idx, rec in snapshot:
+        if severity is not None and rec.get("severity") != severity:
+            continue
+        if service is not None and rec.get("service") != service:
+            continue
+        if endpoint is not None and rec.get("path") != endpoint:
+            continue
+        if request_id is not None and rec.get("request_id") != request_id:
+            continue
+        if q_lower is not None and q_lower not in (rec.get("message") or "").lower():
+            continue
+        if start_dt is not None or end_dt is not None:
+            rec_ts = _parse_fallback_dt(rec.get("timestamp_utc"))
+            if start_dt is not None and rec_ts < start_dt:
+                continue
+            if end_dt is not None and rec_ts > end_dt:
+                continue
+        matched.append((seq_idx, rec))
+
+    reverse_sort = sort_order == "desc"
+
+    def _extract_sort_value(rec: dict) -> Any:
+        if sort_by == "timestamp_utc":
+            return _parse_fallback_dt(rec.get("timestamp_utc"))
+        if sort_by == "ingested_at":
+            return _parse_fallback_dt(rec.get("ingested_at"))
+        if sort_by == "severity":
+            return _LOG_SEVERITY_RANK.get(str(rec.get("severity") or ""), 0)
+        if sort_by == "service":
+            return str(rec.get("service") or "").lower()
+        return rec.get(sort_by)
+
+    if sort_by in ("status_code", "response_time_ms"):
+        non_null = [(seq_idx, rec, _extract_sort_value(rec)) for seq_idx, rec in matched if _extract_sort_value(rec) is not None]
+        null_items = [(seq_idx, rec) for seq_idx, rec in matched if _extract_sort_value(rec) is None]
+        non_null.sort(key=lambda item: (item[2], item[0]), reverse=reverse_sort)
+        null_items.sort(key=lambda item: item[0], reverse=reverse_sort)
+        ordered = [item[1] for item in non_null] + [item[1] for item in null_items]
+    else:
+        matched.sort(
+            key=lambda item: (_extract_sort_value(item[1]), item[0]),
+            reverse=reverse_sort,
+        )
+        ordered = [item[1] for item in matched]
+
+    total_count = len(ordered)
+    return ordered[offset : offset + limit], total_count
+
+
+def query_logs(
+    *,
+    q: Optional[str] = None,
+    severity: Optional[str] = None,
+    service: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    request_id: Optional[str] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    sort_by: str = "timestamp_utc",
+    sort_order: str = "desc",
+    limit: int = DEFAULT_LOG_QUERY_LIMIT,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """
+    Search, filter, sort, and paginate structured logs from `aiops_logs`
+    using parameterized SQLAlchemy queries, with parity in `memory_fallback`.
+    """
+    norm_q = _validate_search_keyword(q)
+    norm_severity = validate_log_severity_filter(severity)
+    norm_service = _validate_service_filter(service)
+    norm_endpoint = _validate_endpoint_filter(endpoint)
+    norm_request_id = validate_request_id_filter(request_id)
+    start_dt = parse_iso_utc_timestamp(start_time, param_name="start_time")
+    end_dt = parse_iso_utc_timestamp(end_time, param_name="end_time")
+
+    if start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise ValueError("start_time must be earlier than or equal to end_time.")
+
+    norm_sort_by, norm_sort_order = validate_sort_params(sort_by, sort_order)
+    safe_limit, safe_offset = validate_pagination_params(limit, offset)
+
+    applied_filters = {
+        "q": norm_q,
+        "severity": norm_severity,
+        "service": norm_service,
+        "endpoint": norm_endpoint,
+        "request_id": norm_request_id,
+        "start_time": start_dt.isoformat() if start_dt is not None else None,
+        "end_time": end_dt.isoformat() if end_dt is not None else None,
+    }
+
+    if _ensure_tables_ready():
+        try:
+            conditions = []
+            if norm_severity is not None:
+                conditions.append(AiopsLog.severity == norm_severity)
+            if norm_service is not None:
+                conditions.append(AiopsLog.service == norm_service)
+            if norm_endpoint is not None:
+                conditions.append(AiopsLog.path == norm_endpoint)
+            if norm_request_id is not None:
+                conditions.append(AiopsLog.request_id == norm_request_id)
+            if start_dt is not None:
+                conditions.append(AiopsLog.timestamp_utc >= start_dt)
+            if end_dt is not None:
+                conditions.append(AiopsLog.timestamp_utc <= end_dt)
+            if norm_q is not None:
+                escaped = _escape_like_pattern(norm_q)
+                conditions.append(AiopsLog.message.ilike(f"%{escaped}%", escape="\\"))
+
+            severity_rank_expr = case(
+                _LOG_SEVERITY_RANK,
+                value=AiopsLog.severity,
+                else_=0,
+            )
+            sort_expr_map = {
+                "timestamp_utc": AiopsLog.timestamp_utc,
+                "ingested_at": AiopsLog.ingested_at,
+                "severity": severity_rank_expr,
+                "service": func.lower(AiopsLog.service),
+                "status_code": AiopsLog.status_code,
+                "response_time_ms": AiopsLog.response_time_ms,
+            }
+            primary_expr = sort_expr_map[norm_sort_by]
+            if norm_sort_order == "asc":
+                primary_order = (
+                    primary_expr.asc().nulls_last()
+                    if norm_sort_by in ("status_code", "response_time_ms")
+                    else primary_expr.asc()
+                )
+                tie_order = AiopsLog.id.asc()
+            else:
+                primary_order = (
+                    primary_expr.desc().nulls_last()
+                    if norm_sort_by in ("status_code", "response_time_ms")
+                    else primary_expr.desc()
+                )
+                tie_order = AiopsLog.id.desc()
+
+            with _SessionLocal() as session:
+                count_stmt = select(func.count()).select_from(AiopsLog)
+                stmt = select(AiopsLog)
+                if conditions:
+                    count_stmt = count_stmt.where(*conditions)
+                    stmt = stmt.where(*conditions)
+
+                total_count = int(session.execute(count_stmt).scalar_one())
+                rows = (
+                    session.execute(
+                        stmt.order_by(primary_order, tie_order)
+                        .offset(safe_offset)
+                        .limit(safe_limit)
+                    )
+                    .scalars()
+                    .all()
+                )
+                serialized = [_serialize_log(row) for row in rows]
+                return {
+                    "log_count": len(serialized),
+                    "total_count": total_count,
+                    "limit": safe_limit,
+                    "offset": safe_offset,
+                    "has_more": (safe_offset + len(serialized)) < total_count,
+                    "max_limit": MAX_LOG_QUERY_LIMIT,
+                    "max_offset": MAX_LOG_QUERY_OFFSET,
+                    "sort_by": norm_sort_by,
+                    "sort_order": norm_sort_order,
+                    "filters": applied_filters,
+                    "storage_mode": _get_storage_backend_name(),
+                    "logs": serialized,
+                }
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Failed to search logs in database; using in-memory fallback",
+                extra={
+                    "event": "log_search_db_error",
+                    "context": {"error_type": type(exc).__name__},
+                },
+            )
+
+    fb_logs, fb_total = _query_fallback_logs(
+        q=norm_q,
+        severity=norm_severity,
+        service=norm_service,
+        endpoint=norm_endpoint,
+        request_id=norm_request_id,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        sort_by=norm_sort_by,
+        sort_order=norm_sort_order,
+        limit=safe_limit,
+        offset=safe_offset,
+    )
+    return {
+        "log_count": len(fb_logs),
+        "total_count": fb_total,
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(fb_logs)) < fb_total,
+        "max_limit": MAX_LOG_QUERY_LIMIT,
+        "max_offset": MAX_LOG_QUERY_OFFSET,
+        "sort_by": norm_sort_by,
+        "sort_order": norm_sort_order,
+        "filters": applied_filters,
+        "storage_mode": "memory_fallback",
+        "logs": fb_logs,
+    }
+
+
+def _persist_correlation_links_in_session(
+    session: Any,
+    incident_id: str,
+    ranked: list[dict[str, Any]],
+) -> int:
+    """
+    Persist unique `(incident_id, log_id)` correlation links safely.
+    Uses savepoints so concurrent refreshes cannot create duplicate rows and
+    non-conflicting links still commit cleanly.
+    """
+    if not ranked:
+        return 0
+
+    existing_log_ids = set(
+        session.execute(
+            select(AiopsIncidentLogLink.log_id).where(
+                AiopsIncidentLogLink.incident_id == incident_id
+            )
+        )
+        .scalars()
+        .all()
+    )
+    now_utc = datetime.now(timezone.utc)
+    new_links = [
+        AiopsIncidentLogLink(
+            incident_id=incident_id,
+            log_id=item["log_id"],
+            correlation_type=item["correlation_type"],
+            correlation_score=item["correlation_score"],
+            created_at=now_utc,
+        )
+        for item in ranked
+        if item["log_id"] not in existing_log_ids
+    ]
+    if not new_links:
+        return 0
+
+    links_persisted = 0
+    try:
+        with session.begin_nested():
+            session.add_all(new_links)
+            session.flush()
+        links_persisted = len(new_links)
+    except IntegrityError:
+        for item in ranked:
+            if item["log_id"] in existing_log_ids:
+                continue
+            link_row = AiopsIncidentLogLink(
+                incident_id=incident_id,
+                log_id=item["log_id"],
+                correlation_type=item["correlation_type"],
+                correlation_score=item["correlation_score"],
+                created_at=now_utc,
+            )
+            try:
+                with session.begin_nested():
+                    session.add(link_row)
+                    session.flush()
+                links_persisted += 1
+                existing_log_ids.add(item["log_id"])
+            except IntegrityError:
+                continue
+
+    session.commit()
+    return links_persisted
+
+
+def _correlate_in_session(
+    session: Any,
+    incident_row: AiopsIncident,
+    mapped_request_id: Optional[str],
+    *,
+    window_seconds: int,
+    limit: int,
+    persist_links: bool,
+) -> tuple[list[dict[str, Any]], int]:
+    """Compute ranked correlated logs and optionally persist unique link rows."""
+    incident_ts = _normalize_utc_dt(incident_row.timestamp_utc)
+    window_start = incident_ts - timedelta(seconds=window_seconds)
+    window_end = incident_ts + timedelta(seconds=window_seconds)
+
+    conditions = [
+        (AiopsLog.path == incident_row.path)
+        & (AiopsLog.timestamp_utc >= window_start)
+        & (AiopsLog.timestamp_utc <= window_end),
+        (AiopsLog.severity.in_(("ERROR", "CRITICAL")))
+        & (AiopsLog.timestamp_utc >= window_start)
+        & (AiopsLog.timestamp_utc <= window_end),
+    ]
+    if mapped_request_id is not None:
+        conditions.append(AiopsLog.request_id == mapped_request_id)
+
+    candidate_rows = (
+        session.execute(select(AiopsLog).where(or_(*conditions)))
+        .scalars()
+        .all()
+    )
+
+    best_matches: dict[str, dict[str, Any]] = {}
+    for log_row in candidate_rows:
+        log_ts = _normalize_utc_dt(log_row.timestamp_utc)
+        delta_sec = abs((log_ts - incident_ts).total_seconds())
+
+        if mapped_request_id is not None and log_row.request_id == mapped_request_id:
+            corr_type = "exact_request_id"
+            corr_score = 1.0
+        elif log_row.path == incident_row.path and delta_sec <= window_seconds:
+            corr_type = "endpoint_time_window"
+            corr_score = round(0.50 + 0.35 * max(0.0, 1.0 - (delta_sec / window_seconds)), 4)
+        elif log_row.severity in ("ERROR", "CRITICAL") and delta_sec <= window_seconds:
+            corr_type = "error_proximity"
+            corr_score = round(0.25 + 0.35 * max(0.0, 1.0 - (delta_sec / window_seconds)), 4)
+        else:
+            continue
+
+        is_heuristic, confidence_label = _get_correlation_metadata(corr_type)
+        existing = best_matches.get(log_row.log_id)
+        if existing is None or corr_score > existing["correlation_score"]:
+            entry = _serialize_log(log_row)
+            entry["correlation_type"] = corr_type
+            entry["correlation_score"] = corr_score
+            entry["is_heuristic"] = is_heuristic
+            entry["confidence_label"] = confidence_label
+            best_matches[log_row.log_id] = entry
+
+    ranked = sorted(
+        best_matches.values(),
+        key=lambda item: (item["correlation_score"], item["timestamp_utc"]),
+        reverse=True,
+    )[:limit]
+
+    links_persisted = 0
+    if persist_links and ranked:
+        links_persisted = _persist_correlation_links_in_session(
+            session, incident_row.incident_id, ranked
+        )
+
+    return ranked, links_persisted
 
 
 def correlate_logs_for_incident(
@@ -1213,95 +1773,14 @@ def correlate_logs_for_incident(
             ).scalar_one_or_none()
             mapped_request_id = req_map.request_id if req_map is not None else None
 
-            incident_ts = _normalize_utc_dt(incident_row.timestamp_utc)
-            window_start = incident_ts - timedelta(seconds=window_seconds)
-            window_end = incident_ts + timedelta(seconds=window_seconds)
-
-            conditions = [
-                (AiopsLog.path == incident_row.path)
-                & (AiopsLog.timestamp_utc >= window_start)
-                & (AiopsLog.timestamp_utc <= window_end),
-                (AiopsLog.severity.in_(("ERROR", "CRITICAL")))
-                & (AiopsLog.timestamp_utc >= window_start)
-                & (AiopsLog.timestamp_utc <= window_end),
-            ]
-            if mapped_request_id is not None:
-                conditions.append(AiopsLog.request_id == mapped_request_id)
-
-            candidate_rows = (
-                session.execute(select(AiopsLog).where(or_(*conditions)))
-                .scalars()
-                .all()
+            ranked, links_persisted = _correlate_in_session(
+                session,
+                incident_row,
+                mapped_request_id,
+                window_seconds=window_seconds,
+                limit=limit,
+                persist_links=persist_links,
             )
-
-            best_matches: dict[str, dict[str, Any]] = {}
-            for log_row in candidate_rows:
-                log_ts = _normalize_utc_dt(log_row.timestamp_utc)
-                delta_sec = abs((log_ts - incident_ts).total_seconds())
-
-                if mapped_request_id is not None and log_row.request_id == mapped_request_id:
-                    corr_type = "exact_request_id"
-                    corr_score = 1.0
-                    is_heuristic = False
-                    confidence_label = "Exact Request Match"
-                elif log_row.path == incident_row.path and delta_sec <= window_seconds:
-                    corr_type = "endpoint_time_window"
-                    corr_score = round(0.50 + 0.35 * max(0.0, 1.0 - (delta_sec / window_seconds)), 4)
-                    is_heuristic = True
-                    confidence_label = "Heuristic Endpoint & Time Match"
-                elif log_row.severity in ("ERROR", "CRITICAL") and delta_sec <= window_seconds:
-                    corr_type = "error_proximity"
-                    corr_score = round(0.25 + 0.35 * max(0.0, 1.0 - (delta_sec / window_seconds)), 4)
-                    is_heuristic = True
-                    confidence_label = "Heuristic Error Proximity"
-                else:
-                    continue
-
-                existing = best_matches.get(log_row.log_id)
-                if existing is None or corr_score > existing["correlation_score"]:
-                    entry = _serialize_log(log_row)
-                    entry["correlation_type"] = corr_type
-                    entry["correlation_score"] = corr_score
-                    entry["is_heuristic"] = is_heuristic
-                    entry["confidence_label"] = confidence_label
-                    best_matches[log_row.log_id] = entry
-
-            ranked = sorted(
-                best_matches.values(),
-                key=lambda item: (item["correlation_score"], item["timestamp_utc"]),
-                reverse=True,
-            )[:limit]
-
-            links_persisted = 0
-            if persist_links and ranked:
-                existing_log_ids = set(
-                    session.execute(
-                        select(AiopsIncidentLogLink.log_id).where(
-                            AiopsIncidentLogLink.incident_id == cleaned_id
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                now_utc = datetime.now(timezone.utc)
-                new_links = [
-                    AiopsIncidentLogLink(
-                        incident_id=cleaned_id,
-                        log_id=item["log_id"],
-                        correlation_type=item["correlation_type"],
-                        correlation_score=item["correlation_score"],
-                        created_at=now_utc,
-                    )
-                    for item in ranked
-                    if item["log_id"] not in existing_log_ids
-                ]
-                if new_links:
-                    try:
-                        session.add_all(new_links)
-                        session.commit()
-                        links_persisted = len(new_links)
-                    except IntegrityError:
-                        session.rollback()
 
             return {
                 "incident_id": cleaned_id,
@@ -1324,7 +1803,6 @@ def correlate_logs_for_incident(
                 "context": {
                     "incident_id": cleaned_id,
                     "error_type": type(exc).__name__,
-                    "error_message": str(exc),
                 },
             },
         )
@@ -1338,3 +1816,147 @@ def correlate_logs_for_incident(
             "correlation_disclaimer": CORRELATION_DISCLAIMER,
             "correlated_logs": [],
         }
+
+
+def get_incident_logs(
+    incident_id: str,
+    *,
+    correlation_type: Optional[str] = None,
+    refresh: bool = False,
+    window_seconds: int = 30,
+    limit: int = DEFAULT_LOG_QUERY_LIMIT,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """
+    Retrieve correlated logs associated with an incident (`aiops_incidents`).
+
+    Reuses existing `aiops_incident_log_links` records unless `refresh=True` or
+    no persisted links exist yet for the incident. Always verifies that the
+    incident exists and preserves correlation metadata and disclaimer.
+    """
+    cleaned_id = str(incident_id or "").strip()
+    if not _INCIDENT_ID_PATTERN.match(cleaned_id):
+        raise ValueError(
+            "Invalid incident_id format. Expected 3-64 alphanumeric, '-' or '_' characters."
+        )
+
+    norm_corr_type = validate_correlation_type_filter(correlation_type)
+
+    if isinstance(window_seconds, bool) or not isinstance(window_seconds, int):
+        raise ValueError("window_seconds must be an integer.")
+    if not (1 <= window_seconds <= MAX_CORRELATION_WINDOW_SECONDS):
+        raise ValueError(
+            f"window_seconds must be between 1 and {MAX_CORRELATION_WINDOW_SECONDS}."
+        )
+
+    safe_limit, safe_offset = validate_pagination_params(limit, offset)
+
+    if not _ensure_tables_ready():
+        raise LogDatabaseError("Persistent log store is unavailable.")
+
+    try:
+        with _SessionLocal() as session:
+            incident_row = session.execute(
+                select(AiopsIncident).where(AiopsIncident.incident_id == cleaned_id)
+            ).scalar_one_or_none()
+            if incident_row is None:
+                raise LookupError(f"Incident '{cleaned_id}' not found.")
+
+            req_map = session.execute(
+                select(AiopsIncidentRequest).where(
+                    AiopsIncidentRequest.incident_id == cleaned_id
+                )
+            ).scalar_one_or_none()
+            mapped_request_id = req_map.request_id if req_map is not None else None
+
+            existing_link = session.execute(
+                select(AiopsIncidentLogLink.id)
+                .where(AiopsIncidentLogLink.incident_id == cleaned_id)
+                .limit(1)
+            ).scalar_one_or_none()
+
+            refreshed = False
+            if refresh or existing_link is None:
+                _correlate_in_session(
+                    session,
+                    incident_row,
+                    mapped_request_id,
+                    window_seconds=window_seconds,
+                    limit=MAX_LOG_QUERY_LIMIT,
+                    persist_links=True,
+                )
+                refreshed = True
+
+            link_conditions = [AiopsIncidentLogLink.incident_id == cleaned_id]
+            if norm_corr_type is not None:
+                link_conditions.append(
+                    AiopsIncidentLogLink.correlation_type == norm_corr_type
+                )
+
+            total_count = int(
+                session.execute(
+                    select(func.count())
+                    .select_from(AiopsIncidentLogLink)
+                    .where(*link_conditions)
+                ).scalar_one()
+            )
+
+            rows = session.execute(
+                select(AiopsIncidentLogLink, AiopsLog)
+                .join(AiopsLog, AiopsIncidentLogLink.log_id == AiopsLog.log_id)
+                .where(*link_conditions)
+                .order_by(
+                    AiopsIncidentLogLink.correlation_score.desc(),
+                    AiopsLog.timestamp_utc.desc(),
+                    AiopsLog.id.desc(),
+                )
+                .offset(safe_offset)
+                .limit(safe_limit)
+            ).all()
+
+            correlated_logs: list[dict[str, Any]] = []
+            for link_row, log_row in rows:
+                is_heuristic, confidence_label = _get_correlation_metadata(
+                    link_row.correlation_type
+                )
+                entry = _serialize_log(log_row)
+                entry["correlation_type"] = link_row.correlation_type
+                entry["correlation_score"] = round(float(link_row.correlation_score), 4)
+                entry["is_heuristic"] = is_heuristic
+                entry["confidence_label"] = confidence_label
+                correlated_logs.append(entry)
+
+            return {
+                "incident_id": cleaned_id,
+                "request_id": mapped_request_id,
+                "correlation_type": norm_corr_type,
+                "window_seconds": window_seconds,
+                "refreshed": refreshed,
+                "log_count": len(correlated_logs),
+                "total_count": total_count,
+                "limit": safe_limit,
+                "offset": safe_offset,
+                "has_more": (safe_offset + len(correlated_logs)) < total_count,
+                "max_limit": MAX_LOG_QUERY_LIMIT,
+                "max_offset": MAX_LOG_QUERY_OFFSET,
+                "storage_mode": _get_storage_backend_name(),
+                "correlation_disclaimer": CORRELATION_DISCLAIMER,
+                "correlated_logs": correlated_logs,
+            }
+
+    except LookupError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error retrieving incident logs",
+            extra={
+                "event": "incident_logs_db_error",
+                "context": {
+                    "incident_id": cleaned_id,
+                    "error_type": type(exc).__name__,
+                },
+            },
+        )
+        raise LogDatabaseError(
+            f"Database error retrieving incident logs: {type(exc).__name__}"
+        ) from exc
