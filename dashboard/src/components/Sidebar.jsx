@@ -6,6 +6,7 @@ const NAV_ITEMS = [
   { id: 'anomaly',        icon: '🔍', label: 'Anomaly Monitor' },
   { id: 'incidents',      icon: '🚨', label: 'Incident History' },
   { id: 'explainability', icon: '🧠', label: 'Explainability' },
+  { id: 'logs',           icon: '📜', label: 'Log Explorer' },
   { id: 'health',         icon: '💚', label: 'System Health' },
 ]
 

@@ -4,6 +4,7 @@ import OverviewPage from './pages/OverviewPage'
 import AnomalyMonitorPage from './pages/AnomalyMonitorPage'
 import IncidentsPage from './pages/IncidentsPage'
 import ExplainabilityPage from './pages/ExplainabilityPage'
+import LogExplorerPage from './pages/LogExplorerPage'
 import SystemHealthPage from './pages/SystemHealthPage'
 import { useDashboardData } from './hooks/useDashboardData'
 
@@ -34,6 +35,8 @@ export default function App() {
         return <IncidentsPage data={dashboardData} onSelectIncident={handleSelectIncident} />
       case 'explainability':
         return <ExplainabilityPage data={dashboardData} preSelectedIncident={selectedIncident} />
+      case 'logs':
+        return <LogExplorerPage />
       case 'health':
         return <SystemHealthPage data={dashboardData} />
       default:
