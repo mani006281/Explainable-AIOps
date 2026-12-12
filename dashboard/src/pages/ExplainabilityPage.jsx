@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import RefreshBar from '../components/RefreshBar'
+import IncidentCorrelatedLogs from '../components/IncidentCorrelatedLogs'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid,
   Tooltip, ResponsiveContainer, Cell
@@ -88,7 +89,11 @@ function FeatureBarChart({ features }) {
   )
 }
 
-function IncidentSelector({ incidents, selectedIdx, onSelect }) {
+function getIncidentOptionKey(inc, index) {
+  return inc?.incident_id || `${inc?.timestamp_utc ?? ''}|${inc?.path ?? ''}|${index}`
+}
+
+function IncidentSelector({ incidents, selectedKey, onSelect }) {
   if (!incidents?.length) return null
 
   return (
@@ -97,8 +102,8 @@ function IncidentSelector({ incidents, selectedIdx, onSelect }) {
         Select incident to explain:
       </label>
       <select
-        value={selectedIdx ?? ''}
-        onChange={e => onSelect(Number(e.target.value))}
+        value={selectedKey ?? ''}
+        onChange={e => onSelect(e.target.value)}
         style={{
           background: 'var(--color-bg-elevated)',
           border: '1px solid var(--color-border)',
@@ -114,9 +119,11 @@ function IncidentSelector({ incidents, selectedIdx, onSelect }) {
         <option value="" disabled>— Choose an incident —</option>
         {incidents.map((inc, i) => {
           const time = new Date(inc.timestamp_utc).toLocaleTimeString('en-IN', { hour12: false })
+          const optionKey = getIncidentOptionKey(inc, i)
+          const idPrefix = inc.incident_id ? `${inc.incident_id} · ` : `#${i + 1} · `
           return (
-            <option key={i} value={i}>
-              #{i + 1} · {time} · {inc.path} · Error: {inc.reconstruction_error?.toFixed(6)}
+            <option key={optionKey} value={optionKey}>
+              {idPrefix}{time} · {inc.path} · Error: {inc.reconstruction_error?.toFixed(6)}
             </option>
           )
         })}
@@ -129,20 +136,39 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
   const { incidents, incidentsError, loading, lastRefreshed,
           refreshPaused, refreshCount, manualRefresh, togglePause } = data
 
-  const incidentList = incidents?.incidents ?? []
-  const [selectedIdx, setSelectedIdx] = useState(0)
+  const incidentList = useMemo(() => incidents?.incidents ?? [], [incidents])
+  const [selectedKey, setSelectedKey] = useState(null)
 
   useEffect(() => {
-    if (preSelectedIncident && incidentList.length > 0) {
-      const idx = incidentList.findIndex(
-        i => i.timestamp_utc === preSelectedIncident.timestamp_utc && i.path === preSelectedIncident.path
+    if (!preSelectedIncident || incidentList.length === 0) return
+    const idx = incidentList.findIndex((item) => {
+      if (preSelectedIncident.incident_id && item.incident_id) {
+        return item.incident_id === preSelectedIncident.incident_id
+      }
+      return (
+        item.timestamp_utc === preSelectedIncident.timestamp_utc &&
+        item.path === preSelectedIncident.path
       )
-      setSelectedIdx(idx >= 0 ? idx : 0)
+    })
+    if (idx >= 0) {
+      setSelectedKey(getIncidentOptionKey(incidentList[idx], idx))
     }
   }, [preSelectedIncident, incidentList])
 
-  const safeIdx = selectedIdx >= 0 && selectedIdx < incidentList.length ? selectedIdx : 0
-  const incident = incidentList[safeIdx] ?? null
+  const matchedIndex = useMemo(() => {
+    if (incidentList.length === 0) return -1
+    if (selectedKey) {
+      const idx = incidentList.findIndex(
+        (item, i) => getIncidentOptionKey(item, i) === selectedKey
+      )
+      if (idx >= 0) return idx
+    }
+    return 0
+  }, [incidentList, selectedKey])
+
+  const incident = matchedIndex >= 0 ? incidentList[matchedIndex] : null
+  const activeSelectKey = matchedIndex >= 0 ? getIncidentOptionKey(incident, matchedIndex) : ''
+  const selectedIncidentId = incident?.incident_id ?? null
   const features = incident?.top_contributing_features ?? []
 
   return (
@@ -188,15 +214,32 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
         <>
           <IncidentSelector
             incidents={incidentList}
-            selectedIdx={safeIdx}
-            onSelect={setSelectedIdx}
+            selectedKey={activeSelectKey}
+            onSelect={setSelectedKey}
           />
 
           {incident && (
             <>
               {/* Incident metadata */}
               <div className="card mb-lg">
-                <div className="section-title">Incident Details</div>
+                <div className="flex-between mb-md" style={{ flexWrap: 'wrap', gap: 'var(--spacing-sm)' }}>
+                  <div className="section-title" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: 'none' }}>
+                    Incident Details
+                  </div>
+                  <div className="flex-center gap-sm" style={{ flexWrap: 'wrap' }}>
+                    {incident.incident_id && (
+                      <span className="badge badge-info text-mono">{incident.incident_id}</span>
+                    )}
+                    {incident.severity && (
+                      <span className={`badge ${incident.severity === 'Critical' || incident.severity === 'High' ? 'badge-danger' : 'badge-warning'}`}>
+                        {incident.severity}
+                      </span>
+                    )}
+                    {incident.status && (
+                      <span className="badge badge-muted">{incident.status}</span>
+                    )}
+                  </div>
+                </div>
                 <div className="grid-4">
                   <div>
                     <div className="metric-label">Timestamp (UTC)</div>
@@ -307,6 +350,9 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
                   </div>
                 </div>
               )}
+
+              {/* Incident Correlated Logs (Stage 6.2) */}
+              <IncidentCorrelatedLogs incidentId={selectedIncidentId} />
             </>
           )}
         </>
