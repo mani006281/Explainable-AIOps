@@ -35,7 +35,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import joblib
 import numpy as np
@@ -524,6 +524,132 @@ def record_observation(
     except Exception as exc:
         # Catch-all: inference errors must never propagate to the
         # HTTP response layer.
+        result.error_message = f"{type(exc).__name__}: {exc}"
+
+    return result
+
+
+def _validate_window_observation(
+    obs: object,
+    index: int,
+) -> tuple[str, Optional[int], float]:
+    """Validate one external `(path, status_code, response_time_ms)` observation."""
+    if isinstance(obs, (str, bytes, bytearray, dict)) or not isinstance(obs, Sequence):
+        raise ValueError(
+            f"Observation at index {index} must be a (path, status_code, response_time_ms) sequence."
+        )
+    if len(obs) != 3:
+        raise ValueError(
+            f"Observation at index {index} must contain exactly 3 elements, got {len(obs)}."
+        )
+
+    path, status_code, response_time_ms = obs
+
+    if not isinstance(path, str):
+        raise ValueError(f"Observation at index {index} has missing or invalid path.")
+    clean_path = path.split("?")[0].strip()
+    if (
+        not clean_path
+        or not clean_path.startswith("/")
+        or any(ord(ch) < 32 for ch in clean_path)
+    ):
+        raise ValueError(f"Observation at index {index} has empty or invalid path.")
+
+    if status_code is not None:
+        if isinstance(status_code, bool) or not isinstance(status_code, int):
+            raise ValueError(
+                f"Observation at index {index} has invalid status_code type: {type(status_code).__name__}."
+            )
+        if not (100 <= status_code <= 599):
+            raise ValueError(
+                f"Observation at index {index} has out-of-range status_code: {status_code}."
+            )
+
+    if response_time_ms is None or isinstance(response_time_ms, bool):
+        raise ValueError(
+            f"Observation at index {index} is missing response_time_ms."
+        )
+    if not isinstance(response_time_ms, (int, float)):
+        raise ValueError(
+            f"Observation at index {index} has non-numeric response_time_ms: {type(response_time_ms).__name__}."
+        )
+    resp_ms = float(response_time_ms)
+    if not math.isfinite(resp_ms):
+        raise ValueError(
+            f"Observation at index {index} has non-finite response_time_ms."
+        )
+    if resp_ms < 0.0:
+        raise ValueError(
+            f"Observation at index {index} has negative response_time_ms: {resp_ms}."
+        )
+
+    return clean_path, status_code, resp_ms
+
+
+def evaluate_observation_window(
+    observations: Sequence[tuple[str, Optional[int], float]],
+) -> AnomalyResult:
+    """
+    Evaluate an externally supplied sequence of exactly WINDOW_SIZE (10)
+    HTTP observations using the existing scaler, LSTM Autoencoder, and
+    threshold WITHOUT mutating `_window` or live detector state.
+    """
+    result = AnomalyResult(threshold=_threshold)
+
+    try:
+        if (
+            isinstance(observations, (str, bytes, bytearray, dict))
+            or not isinstance(observations, Sequence)
+        ):
+            result.error_message = (
+                f"Expected a sequence of {WINDOW_SIZE} observations, "
+                f"got {type(observations).__name__}."
+            )
+            return result
+
+        obs_count = len(observations)
+        result.window_size = obs_count
+        if obs_count != WINDOW_SIZE:
+            result.error_message = (
+                f"Expected exactly {WINDOW_SIZE} observations, got {obs_count}."
+            )
+            return result
+
+        validated = [
+            _validate_window_observation(obs, idx)
+            for idx, obs in enumerate(observations)
+        ]
+
+        feature_dicts = [
+            _extract_features(clean_path, status_code, resp_ms)
+            for clean_path, status_code, resp_ms in validated
+        ]
+
+        last_features = feature_dicts[-1]
+        result.feature_vector = [
+            {"feature": k, "value": v} for k, v in last_features.items()
+        ]
+
+        if not _artifacts_loaded:
+            _load_artifacts()
+
+        if not _artifacts_loaded:
+            result.error_message = _load_error or "Artifacts not loaded"
+            return result
+
+        result.threshold = _threshold
+        result.window_ready = True
+
+        mse, per_feature_errors = _run_inference(feature_dicts)
+        result.reconstruction_error = mse
+        result.per_feature_errors = per_feature_errors
+        result.is_anomaly = mse > _threshold
+
+    except Exception as exc:
+        result.window_ready = False
+        result.is_anomaly = False
+        result.reconstruction_error = None
+        result.per_feature_errors = None
         result.error_message = f"{type(exc).__name__}: {exc}"
 
     return result

@@ -19,6 +19,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     Float,
     ForeignKey,
@@ -192,4 +193,138 @@ class AiopsIncidentLogLink(AiopsBase):
 
     __table_args__ = (
         UniqueConstraint("incident_id", "log_id", name="uq_aiops_incident_log_link"),
+    )
+
+
+class AiopsLogPipelineCheckpoint(AiopsBase):
+    """Persistent pipeline activation watermark preventing historical log replay."""
+
+    __tablename__ = "aiops_log_pipeline_checkpoints"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    pipeline_name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    activated_at_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class AiopsAnomalyOperation(AiopsBase):
+    """Deterministic idempotency registry mapping evaluated anomaly windows to incidents."""
+
+    __tablename__ = "aiops_anomaly_operations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    operation_key: Mapped[str] = mapped_column(
+        String(160), unique=True, nullable=False, index=True
+    )
+    anchor_log_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("aiops_logs.log_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    service: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    dedup_key: Mapped[str] = mapped_column(String(320), nullable=False, index=True)
+    window_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    incident_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("aiops_incidents.incident_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class AiopsAnomalyDedupLock(AiopsBase):
+    """Transaction-scoped database lock target per service:path deduplication key."""
+
+    __tablename__ = "aiops_anomaly_dedup_locks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    dedup_key: Mapped[str] = mapped_column(
+        String(320), unique=True, nullable=False, index=True
+    )
+    last_incident_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class AiopsLogInferenceState(AiopsBase):
+    """Persistent processing, retry, crash-recovery, and reprocessing state per log."""
+
+    __tablename__ = "aiops_log_inference_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    log_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("aiops_logs.log_id", ondelete="RESTRICT"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    service: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    persistence_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reprocess_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reprocess_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, index=True
+    )
+    skip_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_reeval_outcome: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    dedup_key: Mapped[str | None] = mapped_column(String(320), nullable=True, index=True)
+    operation_key: Mapped[str | None] = mapped_column(
+        String(160), nullable=True, index=True
+    )
+    window_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    deduplicated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_anomaly: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    reconstruction_error: Mapped[float | None] = mapped_column(Float, nullable=True)
+    threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    top_features_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    initial_incident_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("aiops_incidents.incident_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    incident_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("aiops_incidents.incident_id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    correlation_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_applicable"
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    claimed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    inference_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_evaluated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        Index("ix_aiops_log_inf_status_retry", "status", "next_retry_at"),
+        Index("ix_aiops_log_inf_reprocess", "reprocess_requested", "status"),
+        Index("ix_aiops_log_inf_dedup_proc", "dedup_key", "status", "processed_at"),
+        Index("ix_aiops_log_inf_corr_status", "status", "correlation_status"),
     )

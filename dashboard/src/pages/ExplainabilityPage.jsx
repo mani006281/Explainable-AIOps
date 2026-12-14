@@ -1,5 +1,6 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import RefreshBar from '../components/RefreshBar'
+import IncidentLifecyclePanel from '../components/IncidentLifecyclePanel'
 import IncidentCorrelatedLogs from '../components/IncidentCorrelatedLogs'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid,
@@ -138,6 +139,7 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
 
   const incidentList = useMemo(() => incidents?.incidents ?? [], [incidents])
   const [selectedKey, setSelectedKey] = useState(null)
+  const [updatedById, setUpdatedById] = useState({})
 
   useEffect(() => {
     if (!preSelectedIncident || incidentList.length === 0) return
@@ -166,7 +168,37 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
     return 0
   }, [incidentList, selectedKey])
 
-  const incident = matchedIndex >= 0 ? incidentList[matchedIndex] : null
+  const baseIncident = matchedIndex >= 0 ? incidentList[matchedIndex] : null
+  const localOverride = baseIncident?.incident_id ? updatedById[baseIncident.incident_id] : null
+
+  const incident = useMemo(() => {
+    if (!baseIncident) return null
+    if (!localOverride) return baseIncident
+
+    const baseTime = baseIncident.updated_at ? Date.parse(baseIncident.updated_at) : NaN
+    const localTime = localOverride.updated_at ? Date.parse(localOverride.updated_at) : NaN
+    const localIsNewer =
+      Number.isNaN(baseTime) ||
+      Number.isNaN(localTime) ||
+      localTime > baseTime
+
+    return localIsNewer ? { ...baseIncident, ...localOverride } : baseIncident
+  }, [baseIncident, localOverride])
+
+  const handleIncidentUpdated = useCallback((updatedIncident) => {
+    const updatedId = updatedIncident?.incident_id
+    if (!updatedId) return
+
+    setUpdatedById((prev) => ({
+      ...prev,
+      [updatedId]: updatedIncident,
+    }))
+
+    if (typeof manualRefresh === 'function') {
+      manualRefresh()
+    }
+  }, [manualRefresh])
+
   const activeSelectKey = matchedIndex >= 0 ? getIncidentOptionKey(incident, matchedIndex) : ''
   const selectedIncidentId = incident?.incident_id ?? null
   const features = incident?.top_contributing_features ?? []
@@ -294,6 +326,13 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
                   </div>
                 )}
               </div>
+
+              {/* Incident Lifecycle & Audit Timeline (Stage 6.4) */}
+              <IncidentLifecyclePanel
+                incidentId={selectedIncidentId}
+                incident={incident}
+                onUpdated={handleIncidentUpdated}
+              />
 
               {/* Feature Visualization */}
               {features.length > 0 ? (

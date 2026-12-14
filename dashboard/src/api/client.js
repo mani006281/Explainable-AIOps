@@ -18,6 +18,13 @@ const LOG_QUERY_KEYS = [
   'offset',
 ]
 
+const INCIDENT_QUERY_KEYS = [
+  'limit',
+  'offset',
+  'status',
+  'severity',
+]
+
 const INCIDENT_LOG_QUERY_KEYS = [
   'correlation_type',
   'refresh',
@@ -25,6 +32,8 @@ const INCIDENT_LOG_QUERY_KEYS = [
   'limit',
   'offset',
 ]
+
+const MAX_INCIDENT_DESCRIPTION_LENGTH = 500
 
 function createAbortError(message = 'Request aborted') {
   if (typeof DOMException !== 'undefined') {
@@ -198,6 +207,42 @@ function buildSearchParams(params, allowedKeys) {
   return searchParams
 }
 
+function normalizeIncidentId(incidentId) {
+  const cleanedId = typeof incidentId === 'string'
+    ? incidentId.trim()
+    : String(incidentId ?? '').trim()
+
+  if (!cleanedId) {
+    throw new Error('incidentId is required')
+  }
+  return cleanedId
+}
+
+function buildRequestOptions(options = {}, extraFetchOptions = {}) {
+  const reqOptions = { ...extraFetchOptions }
+  if (options?.signal !== undefined) {
+    reqOptions.signal = options.signal
+  }
+  if (
+    typeof options?.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+  ) {
+    reqOptions.timeoutMs = options.timeoutMs
+  }
+  return reqOptions
+}
+
+async function readJsonOrThrow(res) {
+  if (!res.ok) {
+    const message = await parseApiError(res, `HTTP ${res.status}`)
+    const err = new Error(message)
+    err.status = res.status
+    throw err
+  }
+  return res.json()
+}
+
 export async function fetchHealth() {
   const res = await fetchWithTimeout(`${BASE_URL}/health`)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -216,10 +261,82 @@ export async function fetchAiopsStatus() {
   return res.json()
 }
 
-export async function fetchIncidents(limit = 100) {
-  const res = await fetchWithTimeout(`${BASE_URL}/aiops/incidents?limit=${limit}`)
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
+export async function fetchIncidents(limitOrParams = 100, options = {}) {
+  let params
+  if (typeof limitOrParams === 'number') {
+    params = Number.isFinite(limitOrParams) ? { limit: limitOrParams } : {}
+  } else if (limitOrParams && typeof limitOrParams === 'object' && !Array.isArray(limitOrParams)) {
+    params = limitOrParams
+  } else {
+    params = {}
+  }
+
+  const searchParams = buildSearchParams(params, INCIDENT_QUERY_KEYS)
+  const query = searchParams.toString()
+  const url = query ? `${BASE_URL}/aiops/incidents?${query}` : `${BASE_URL}/aiops/incidents`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function fetchIncidentDetail(incidentId, options = {}) {
+  const cleanedId = normalizeIncidentId(incidentId)
+  const encodedId = encodeURIComponent(cleanedId)
+  const url = `${BASE_URL}/aiops/incidents/${encodedId}`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function updateIncidentStatus(incidentId, payload = {}, options = {}) {
+  const cleanedId = normalizeIncidentId(incidentId)
+  const encodedId = encodeURIComponent(cleanedId)
+
+  const rawStatus = payload && typeof payload === 'object' ? payload.status : undefined
+  const cleanedStatus = typeof rawStatus === 'string'
+    ? rawStatus.trim()
+    : String(rawStatus ?? '').trim()
+
+  if (!cleanedStatus) {
+    throw new Error('status is required')
+  }
+
+  const requestBody = {
+    status: cleanedStatus,
+  }
+
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    payload.description !== undefined &&
+    payload.description !== null
+  ) {
+    if (typeof payload.description !== 'string') {
+      throw new Error('description must be a string')
+    }
+    const cleanedDescription = payload.description.trim()
+    if (cleanedDescription) {
+      if (cleanedDescription.length > MAX_INCIDENT_DESCRIPTION_LENGTH) {
+        throw new Error(
+          `description must not exceed ${MAX_INCIDENT_DESCRIPTION_LENGTH} characters`
+        )
+      }
+      requestBody.description = cleanedDescription
+    }
+  }
+
+  const url = `${BASE_URL}/aiops/incidents/${encodedId}/status`
+  const res = await fetchWithTimeout(
+    url,
+    buildRequestOptions(options, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(requestBody),
+    })
+  )
+  return readJsonOrThrow(res)
 }
 
 export async function fetchLogs(params = {}, options = {}) {

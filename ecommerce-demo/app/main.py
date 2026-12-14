@@ -59,6 +59,13 @@ from app.log_ingestion import (
     sanitize_value,
 )
 
+from app.log_anomaly_pipeline import (
+    init_pipeline_store,
+    notify_pipeline_worker,
+    start_pipeline_worker,
+    stop_pipeline_worker,
+)
+
 from app.routes.products import router as products_router
 from app.routes.users import router as users_router
 from app.routes.orders import router as orders_router
@@ -68,10 +75,15 @@ from app.routes.payments import router as payments_router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Safely initialize only the AIOps persistent tables on startup."""
+    """Safely initialize AIOps persistent stores and background log pipeline worker."""
     await asyncio.to_thread(init_incident_store)
     await asyncio.to_thread(init_log_store)
-    yield
+    await asyncio.to_thread(init_pipeline_store)
+    await asyncio.to_thread(start_pipeline_worker)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(stop_pipeline_worker)
 
 
 app = FastAPI(
@@ -764,6 +776,9 @@ async def aiops_ingest_logs(request: Request):
         )
 
     result = await asyncio.to_thread(ingest_log_batch, raw_entries)
+
+    if result.get("persisted", 0) > 0:
+        notify_pipeline_worker()
 
     return {
         "service": "ecommerce-aiops",
