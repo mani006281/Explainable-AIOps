@@ -285,6 +285,8 @@ def _serialize_event(event: AiopsIncidentEvent) -> dict:
         "new_status": event.new_status,
         "event_timestamp": _format_dt(event.event_timestamp),
         "description": event.description,
+        "actor_id": event.actor_id,
+        "actor_role": event.actor_role,
     }
 
 
@@ -625,6 +627,8 @@ def update_incident_status(
     incident_id: str,
     new_status: str,
     description: Optional[str] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
 ) -> dict:
     """
     Transition an incident's lifecycle status (`Open -> Acknowledged -> Resolved`)
@@ -661,6 +665,8 @@ def update_incident_status(
             row.updated_at = now_dt
 
             clean_desc = description.strip() if isinstance(description, str) and description.strip() else None
+            clean_actor_id = actor_id.strip()[:64] if isinstance(actor_id, str) and actor_id.strip() else None
+            clean_actor_role = actor_role.strip()[:24] if isinstance(actor_role, str) and actor_role.strip() else None
             event_row = AiopsIncidentEvent(
                 event_id=_generate_event_id(),
                 incident_id=row.incident_id,
@@ -669,6 +675,8 @@ def update_incident_status(
                 new_status=target_status,
                 event_timestamp=now_dt,
                 description=clean_desc or f"Status transitioned from {current_status} to {target_status}.",
+                actor_id=clean_actor_id,
+                actor_role=clean_actor_role,
             )
             session.add(event_row)
             session.commit()

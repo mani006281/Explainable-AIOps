@@ -7,14 +7,33 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Optional, Union
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app.database import test_database_connection
+import app.auth as auth_module
+import app.incident_store as incident_store_module
+from app.auth import (
+    AuthConfigurationError,
+    AuthDatabaseError,
+    AuthenticatedPrincipal,
+    InactiveAccountError,
+    InvalidCredentialsError,
+    UserNotFoundError,
+    authenticate_user,
+    bump_token_version,
+    create_access_token,
+    get_current_user,
+    init_auth_store,
+    load_auth_config,
+    load_cors_origins,
+    require_ingestor_if_enabled,
+    require_roles_if_enabled,
+)
+from app.database import engine as default_engine, test_database_connection
 from app.logging.logger import (
     get_logger,
     get_request_id,
@@ -75,9 +94,16 @@ from app.routes.payments import router as payments_router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Safely initialize AIOps persistent stores and background log pipeline worker."""
+    """Safely initialize AIOps persistent stores, auth validation, and pipeline worker."""
+    cfg = load_auth_config(require_secret=None)
+    load_cors_origins()
     await asyncio.to_thread(init_incident_store)
     await asyncio.to_thread(init_log_store)
+    if cfg.auth_enabled or (
+        incident_store_module._active_engine is default_engine
+        or auth_module._active_engine is not default_engine
+    ):
+        await asyncio.to_thread(init_auth_store)
     await asyncio.to_thread(init_pipeline_store)
     await asyncio.to_thread(start_pipeline_worker)
     try:
@@ -101,21 +127,23 @@ app = FastAPI(
 # CORS Configuration
 # ---------------------------------------------------------
 
-# Allow React frontend running on Vite development ports.
-# Only explicitly listed local origins are permitted.
+def get_cors_middleware_kwargs() -> dict[str, Any]:
+    """Build strict, environment-driven CORS middleware parameters."""
+    return {
+        "allow_origins": load_cors_origins(),
+        "allow_credentials": False,
+        "allow_methods": ["GET", "POST", "PATCH", "OPTIONS"],
+        "allow_headers": [
+            "Authorization",
+            "Content-Type",
+            "X-API-Key",
+            "X-Request-ID",
+        ],
+        "expose_headers": ["X-Request-ID"],
+    }
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5174",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+app.add_middleware(CORSMiddleware, **get_cors_middleware_kwargs())
 
 
 logger = get_logger()
@@ -420,11 +448,110 @@ def health_check():
 @app.get("/health/database")
 def database_health():
 
-    database = test_database_connection()
+    test_database_connection()
 
     return {
-        "database": database,
+        "database": "postgresql",
         "status": "connected",
+    }
+
+
+# ---------------------------------------------------------
+# AIOps Authentication Endpoints
+# ---------------------------------------------------------
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(..., min_length=3, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+@app.post("/aiops/auth/login", tags=["AIOps Auth"])
+async def aiops_auth_login(payload: LoginRequest):
+    """
+    Authenticate an AIOps operator and issue an HS256 JWT access token.
+    Always validates credentials regardless of AIOPS_AUTH_ENABLED.
+    """
+    try:
+        cfg = load_auth_config(require_secret=True)
+        principal = await asyncio.to_thread(
+            authenticate_user,
+            payload.username,
+            payload.password,
+        )
+        token_info = create_access_token(principal, config=cfg)
+    except AuthConfigurationError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication configuration is unavailable or invalid.",
+        ) from exc
+    except AuthDatabaseError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication service is temporarily unavailable.",
+        ) from exc
+    except (InvalidCredentialsError, InactiveAccountError) as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    return {
+        "service": "ecommerce-aiops",
+        "access_token": token_info["access_token"],
+        "token_type": token_info["token_type"],
+        "expires_at": token_info["expires_at"],
+        "expires_in_seconds": token_info["expires_in_seconds"],
+        "user": {
+            "user_id": principal.actor_id,
+            "username": principal.username,
+            "display_name": principal.display_name,
+            "role": principal.role,
+        },
+    }
+
+
+@app.get("/aiops/auth/me", tags=["AIOps Auth"])
+async def aiops_auth_me(
+    principal: AuthenticatedPrincipal = Depends(get_current_user),
+):
+    """Return the currently authenticated AIOps operator profile."""
+    return {
+        "service": "ecommerce-aiops",
+        "user": {
+            "user_id": principal.actor_id,
+            "username": principal.username,
+            "display_name": principal.display_name,
+            "role": principal.role,
+            "token_version": principal.token_version,
+        },
+    }
+
+
+@app.post("/aiops/auth/logout", tags=["AIOps Auth"])
+async def aiops_auth_logout(
+    principal: AuthenticatedPrincipal = Depends(get_current_user),
+):
+    """Invalidate active JWTs for the current operator by incrementing token_version."""
+    try:
+        await asyncio.to_thread(bump_token_version, principal.actor_id)
+    except AuthDatabaseError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication service is temporarily unavailable.",
+        ) from exc
+    except UserNotFoundError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication principal not found.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    return {
+        "service": "ecommerce-aiops",
+        "message": "Logged out successfully.",
     }
 
 
@@ -433,7 +560,11 @@ def database_health():
 # ---------------------------------------------------------
 
 @app.get("/aiops/status", tags=["AIOps"])
-def aiops_status():
+def aiops_status(
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
+):
     """
     Read-only status endpoint for the Explainable AIOps anomaly detector.
 
@@ -493,6 +624,9 @@ async def aiops_incidents(
     offset: int = Query(default=0, ge=0),
     status: Optional[str] = Query(default=None),
     severity: Optional[str] = Query(default=None),
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
 ):
     """
     Retrieve persistent incident history from PostgreSQL (newest first),
@@ -525,7 +659,12 @@ async def aiops_incidents(
 
 
 @app.get("/aiops/incidents/{incident_id}", tags=["AIOps"])
-async def aiops_incident_detail(incident_id: str):
+async def aiops_incident_detail(
+    incident_id: str,
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
+):
     """
     Retrieve a single persistent incident and its audit event history.
     """
@@ -549,6 +688,9 @@ async def aiops_incident_detail(incident_id: str):
 async def aiops_update_incident_status(
     incident_id: str,
     payload: IncidentStatusUpdate,
+    principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("ANALYST", "ADMIN")
+    ),
 ):
     """
     Transition an incident status along the lifecycle:
@@ -561,6 +703,8 @@ async def aiops_update_incident_status(
             incident_id=incident_id,
             new_status=payload.status,
             description=payload.description,
+            actor_id=principal.actor_id if principal is not None else None,
+            actor_role=principal.role if principal is not None else None,
         )
     except (InvalidIncidentIdError, InvalidIncidentStatusError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -594,6 +738,9 @@ async def aiops_incident_logs(
         le=MAX_LOG_QUERY_LIMIT,
     ),
     offset: int = Query(default=0, ge=0, le=MAX_LOG_QUERY_OFFSET),
+    principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
 ):
     """
     Retrieve correlated structured logs associated with a specific incident.
@@ -602,6 +749,12 @@ async def aiops_incident_logs(
     `refresh=True` or no links exist yet, and includes explicit non-causal
     correlation metadata and disclaimer.
     """
+    if refresh and principal is not None and principal.role not in ("ANALYST", "ADMIN"):
+        raise HTTPException(
+            status_code=403,
+            detail="Insufficient permissions to refresh incident log correlations.",
+        )
+
     try:
         result = await asyncio.to_thread(
             get_incident_logs,
@@ -734,7 +887,11 @@ async def _read_bounded_json_body(request: Request) -> Any:
         raise HTTPException(status_code=400, detail="Malformed JSON payload.") from exc
 
 
-@app.post("/aiops/logs/ingest", tags=["AIOps"])
+@app.post(
+    "/aiops/logs/ingest",
+    tags=["AIOps"],
+    dependencies=[Depends(require_ingestor_if_enabled)],
+)
 async def aiops_ingest_logs(request: Request):
     """
     Ingest one structured/raw log or a batch of up to 100 logs.
@@ -812,6 +969,9 @@ async def aiops_search_logs(
         le=MAX_LOG_QUERY_LIMIT,
     ),
     offset: int = Query(default=0, ge=0, le=MAX_LOG_QUERY_OFFSET),
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
 ):
     """
     Search, filter, sort, and paginate structured logs from `aiops_logs`
@@ -849,7 +1009,12 @@ async def aiops_search_logs(
     "/debug/test-latency",
     include_in_schema=False,
 )
-async def debug_test_latency(delay_ms: int = 1000):
+async def debug_test_latency(
+    delay_ms: int = 1000,
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("ADMIN")
+    ),
+):
 
     # Require explicit development configuration.
 

@@ -1,6 +1,7 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from sqlalchemy import text
 
+from app.auth import require_roles_if_enabled
 from app.database import engine
 
 
@@ -10,7 +11,7 @@ router = APIRouter(
 )
 
 
-@router.get("/")
+@router.get("/", dependencies=[Depends(require_roles_if_enabled("ADMIN"))])
 def get_users():
     with engine.connect() as connection:
         result = connection.execute(

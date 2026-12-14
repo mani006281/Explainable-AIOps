@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -102,6 +103,8 @@ class AiopsIncidentEvent(AiopsBase):
         DateTime(timezone=True), nullable=False, default=utc_now, index=True
     )
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    actor_role: Mapped[str | None] = mapped_column(String(24), nullable=True)
 
     incident: Mapped[AiopsIncident] = relationship(
         "AiopsIncident",
@@ -327,4 +330,71 @@ class AiopsLogInferenceState(AiopsBase):
         Index("ix_aiops_log_inf_reprocess", "reprocess_requested", "status"),
         Index("ix_aiops_log_inf_dedup_proc", "dedup_key", "status", "processed_at"),
         Index("ix_aiops_log_inf_corr_status", "status", "correlation_status"),
+    )
+
+
+class AiopsUser(AiopsBase):
+    """Persistent AIOps operator principal (strictly separate from e-commerce users)."""
+
+    __tablename__ = "aiops_users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+    username: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(String(24), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('ADMIN', 'ANALYST', 'VIEWER')",
+            name="ck_aiops_users_role",
+        ),
+        Index("ix_aiops_users_role_active", "role", "is_active"),
+    )
+
+
+class AiopsApiKey(AiopsBase):
+    """Hashed service API keys for automated AIOps log ingestion clients."""
+
+    __tablename__ = "aiops_api_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key_id: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    key_prefix: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    key_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(24), nullable=False, default="INGESTOR")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint("role = 'INGESTOR'", name="ck_aiops_api_keys_role"),
+        Index("ix_aiops_api_keys_active_prefix", "is_active", "key_prefix"),
     )

@@ -187,7 +187,7 @@ def run_tests() -> int:
 
         # 10. Existing API response compatibility
         print("\n[10] FastAPI endpoint compatibility")
-        api_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity=None))
+        api_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity=None, _principal=None))
         required_keys = {
             "service",
             "incident_count",
@@ -199,19 +199,20 @@ def run_tests() -> int:
         _assert(api_list["explanation_disclaimer"] == EXPLANATION_DISCLAIMER, "Disclaimer matches")
         _assert(api_list["incident_count"] == 3, "incident_count == 3")
 
-        api_detail = asyncio.run(aiops_incident_detail(inc1["incident_id"]))
+        api_detail = asyncio.run(aiops_incident_detail(inc1["incident_id"], _principal=None))
         _assert(api_detail["incident"]["incident_id"] == inc1["incident_id"], "GET /aiops/incidents/{id} works")
 
         api_patch = asyncio.run(
             aiops_update_incident_status(
                 inc2["incident_id"],
                 IncidentStatusUpdate(status="Acknowledged", description="Triaged"),
+                principal=None,
             )
         )
         _assert(api_patch["incident"]["status"] == "Acknowledged", "PATCH /aiops/incidents/{id}/status works")
 
         try:
-            asyncio.run(aiops_incident_detail("INC-MISSING123"))
+            asyncio.run(aiops_incident_detail("INC-MISSING123", _principal=None))
             _assert(False, "GET missing incident returns HTTP 404")
         except HTTPException as exc:
             _assert(exc.status_code == 404, "GET missing incident returns HTTP 404")
@@ -242,7 +243,7 @@ def run_tests() -> int:
                 _assert(True, "Explicit detail lookup raises IncidentDatabaseError on DB outage")
 
             try:
-                asyncio.run(aiops_incident_detail(fb_inc["incident_id"]))
+                asyncio.run(aiops_incident_detail(fb_inc["incident_id"], _principal=None))
                 _assert(False, "GET detail returns HTTP 503 on DB outage")
             except HTTPException as exc:
                 _assert(exc.status_code == 503, "GET detail returns HTTP 503 on DB outage")
@@ -252,6 +253,7 @@ def run_tests() -> int:
                     aiops_update_incident_status(
                         fb_inc["incident_id"],
                         IncidentStatusUpdate(status="Acknowledged"),
+                        principal=None,
                     )
                 )
                 _assert(False, "PATCH status returns HTTP 503 on DB outage")
@@ -272,6 +274,7 @@ def run_tests() -> int:
             aiops_update_incident_status(
                 inc_direct["incident_id"],
                 IncidentStatusUpdate(status="Resolved", description="Auto-cleared transient spike"),
+                principal=None,
             )
         )
         direct_inc = direct_res["incident"]
@@ -309,6 +312,7 @@ def run_tests() -> int:
                     aiops_update_incident_status(
                         inc2["incident_id"],
                         IncidentStatusUpdate(status=bad_target),
+                        principal=None,
                     )
                 )
                 _assert(False, f"Transition Acknowledged -> {bad_target} rejected with 409")
@@ -322,6 +326,7 @@ def run_tests() -> int:
                     aiops_update_incident_status(
                         inc_direct["incident_id"],
                         IncidentStatusUpdate(status=bad_target),
+                        principal=None,
                     )
                 )
                 _assert(False, f"Transition Resolved -> {bad_target} rejected with 409")
@@ -334,6 +339,7 @@ def run_tests() -> int:
                 aiops_update_incident_status(
                     inc3["incident_id"],
                     IncidentStatusUpdate(status="Open"),
+                    principal=None,
                 )
             )
             _assert(False, "Transition Open -> Open returns HTTP 409")
@@ -346,6 +352,7 @@ def run_tests() -> int:
                 aiops_update_incident_status(
                     inc3["incident_id"],
                     IncidentStatusUpdate(status="InvalidState"),
+                    principal=None,
                 )
             )
             _assert(False, "PATCH invalid status returns HTTP 400")
@@ -358,6 +365,7 @@ def run_tests() -> int:
                 aiops_update_incident_status(
                     "bad id!",
                     IncidentStatusUpdate(status="Acknowledged"),
+                    principal=None,
                 )
             )
             _assert(False, "PATCH malformed incident_id returns HTTP 400")
@@ -370,6 +378,7 @@ def run_tests() -> int:
                 aiops_update_incident_status(
                     "INC-NONEXISTENT99",
                     IncidentStatusUpdate(status="Acknowledged"),
+                    principal=None,
                 )
             )
             _assert(False, "PATCH nonexistent incident_id returns HTTP 404")
@@ -378,13 +387,13 @@ def run_tests() -> int:
 
         # 13. Status & severity filtering on GET /aiops/incidents
         print("\n[13] Incident listing filters (status & severity)")
-        resolved_list = asyncio.run(aiops_incidents(limit=100, offset=0, status="Resolved", severity=None))
+        resolved_list = asyncio.run(aiops_incidents(limit=100, offset=0, status="Resolved", severity=None, _principal=None))
         _assert(
             resolved_list["incident_count"] == 2
             and all(i["status"] == "Resolved" for i in resolved_list["incidents"]),
             "status='Resolved' filter returns only Resolved incidents",
         )
-        crit_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity="Critical"))
+        crit_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity="Critical", _principal=None))
         expected_critical_ids = {inc1["incident_id"], inc2["incident_id"], inc_direct["incident_id"]}
         actual_critical_ids = {i["incident_id"] for i in crit_list["incidents"]}
         _assert(
@@ -393,7 +402,7 @@ def run_tests() -> int:
             and all(i["severity"] == "Critical" for i in crit_list["incidents"]),
             "severity='Critical' filter returns all and only Critical incidents",
         )
-        low_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity="Low"))
+        low_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity="Low", _principal=None))
         _assert(
             low_list["incident_count"] == 1
             and low_list["incidents"][0]["incident_id"] == inc3["incident_id"]
@@ -401,7 +410,7 @@ def run_tests() -> int:
             "severity='Low' filter returns only the Low severity incident",
         )
         try:
-            asyncio.run(aiops_incidents(limit=100, offset=0, status="Unknown", severity=None))
+            asyncio.run(aiops_incidents(limit=100, offset=0, status="Unknown", severity=None, _principal=None))
             _assert(False, "Invalid status filter returns HTTP 400")
         except HTTPException as exc:
             _assert(exc.status_code == 400, "Invalid status filter returns HTTP 400")

@@ -484,7 +484,11 @@ def test_02_real_ingestion_and_real_lstm_pipeline() -> None:
                                 AiopsLogInferenceState.log_id == target_log_id
                             )
                         ).scalar_one_or_none()
-                        return row is not None and row.status == "completed"
+                        return (
+                            row is not None
+                            and row.status == "completed"
+                            and row.correlation_status != "pending"
+                        )
 
                 reached = await _wait_until(_done, timeout=15.0)
                 _assert(reached, "Worker processed real 10-log window to completion")

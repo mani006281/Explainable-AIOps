@@ -1,7 +1,8 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text
 
+from app.auth import require_roles_if_enabled
 from app.database import engine
 from app.logging.logger import get_logger
 
@@ -78,7 +79,7 @@ def create_order(order: OrderCreate):
     }
 
 
-@router.get("/{order_id}")
+@router.get("/{order_id}", dependencies=[Depends(require_roles_if_enabled("ADMIN", "ANALYST"))])
 def get_order(order_id: int):
 
     with engine.connect() as connection:
