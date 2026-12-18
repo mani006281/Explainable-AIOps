@@ -271,12 +271,19 @@ def load_auth_config(*, require_secret: Optional[bool] = None) -> AuthConfig:
     """
     Load and validate authentication environment configuration.
 
-    When AIOPS_AUTH_ENABLED=false and require_secret is not True, an unset
-    AIOPS_AUTH_SECRET is tolerated so non-auth tests can import and run safely.
-    When authentication is enabled (or require_secret=True), a missing or weak
-    (< 32 chars) AIOPS_AUTH_SECRET fails closed with AuthConfigurationError.
+    When APP_ENV is "production" or "prod", AIOPS_AUTH_ENABLED=true (along with a
+    valid >= 32-char AIOPS_AUTH_SECRET) is strictly required and fails closed with
+    AuthConfigurationError if missing or false.
+    Outside production, AIOPS_AUTH_ENABLED=false tolerates an unset AIOPS_AUTH_SECRET
+    unless require_secret=True so local development and non-auth tests run safely.
     """
+    app_env = os.getenv("APP_ENV", "").strip().lower()
     auth_enabled = _parse_bool_env("AIOPS_AUTH_ENABLED", DEFAULT_AUTH_ENABLED)
+    if app_env in ("production", "prod") and not auth_enabled:
+        raise AuthConfigurationError(
+            "Authentication must be enabled when APP_ENV is 'production' or 'prod' "
+            "(set AIOPS_AUTH_ENABLED=true and a >= 32-character AIOPS_AUTH_SECRET)."
+        )
     ttl_minutes = _parse_int_env(
         "AIOPS_AUTH_TOKEN_TTL_MINUTES",
         DEFAULT_TOKEN_TTL_MINUTES,

@@ -12,7 +12,9 @@ function StatusCodeBadge({ code }) {
 function formatTimestamp(ts) {
   try {
     const d = new Date(ts)
+    if (Number.isNaN(d.getTime())) return String(ts ?? '—')
     return d.toLocaleString('en-IN', {
+      timeZone: 'UTC',
       month: 'short', day: '2-digit',
       hour: '2-digit', minute: '2-digit', second: '2-digit',
       hour12: false,
@@ -48,7 +50,7 @@ export default function IncidentsPage({ data, onSelectIncident }) {
       <div className="page-header">
         <h1>🚨 Incident History</h1>
         <p className="subtitle">
-          Bounded in-memory log of the most recent {incidents?.max_capacity ?? 100} detected anomaly incidents, newest first.
+          Persistent anomaly incident log stored in PostgreSQL (up to {incidents?.max_capacity ?? 100} most recent shown, with bounded in-memory fallback).
         </p>
       </div>
 
@@ -82,7 +84,7 @@ export default function IncidentsPage({ data, onSelectIncident }) {
           <div className="metric-value mt-sm" style={{ fontSize: '2rem', color: 'var(--color-info)' }}>
             {incidents?.max_capacity ?? 100}
           </div>
-          <div className="metric-label">bounded in-memory (FIFO eviction)</div>
+          <div className="metric-label">max returned per query (with memory fallback)</div>
         </div>
         <div className="card">
           <div className="card-title">Avg Reconstruction Error</div>
@@ -107,6 +109,7 @@ export default function IncidentsPage({ data, onSelectIncident }) {
         </div>
         <input
           type="text"
+          aria-label="Filter incidents by path, status, or feature"
           placeholder="Filter by path, status, or feature…"
           value={filter}
           onChange={e => setFilter(e.target.value)}
@@ -118,7 +121,6 @@ export default function IncidentsPage({ data, onSelectIncident }) {
             padding: '5px 12px',
             fontSize: '0.8rem',
             width: 260,
-            outline: 'none',
           }}
         />
       </div>
@@ -156,9 +158,10 @@ export default function IncidentsPage({ data, onSelectIncident }) {
             <tbody>
               {filtered.map((inc, i) => {
                 const topFeat = inc.top_contributing_features?.[0]
+                const rowKey = inc.incident_id ?? `${inc.timestamp_utc ?? 'row'}-${inc.path ?? ''}-${i}`
                 return (
                   <tr
-                    key={i}
+                    key={rowKey}
                     className={`row-anomaly${selectedIdx === i ? ' row-selected' : ''}`}
                     onClick={() => handleRowClick(inc, i)}
                     title="Click to view explainability details"
@@ -183,13 +186,24 @@ export default function IncidentsPage({ data, onSelectIncident }) {
                     <td style={{ color: 'var(--color-warning)', fontSize: '0.8rem' }}>
                       {topFeat?.feature ?? '—'}
                     </td>
-                    <td>
-                      <span style={{
-                        fontSize: '0.72rem', color: 'var(--color-primary)',
-                        cursor: 'pointer', fontWeight: 600,
-                      }}>
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        onClick={() => handleRowClick(inc, i)}
+                        aria-label={`View explainability details for ${inc.incident_id || `incident ${i + 1}`}`}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          padding: '2px 4px',
+                          font: 'inherit',
+                          fontSize: '0.72rem',
+                          color: 'var(--color-primary)',
+                          cursor: 'pointer',
+                          fontWeight: 600,
+                        }}
+                      >
                         View →
-                      </span>
+                      </button>
                     </td>
                   </tr>
                 )

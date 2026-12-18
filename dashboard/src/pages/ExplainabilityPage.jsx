@@ -99,10 +99,14 @@ function IncidentSelector({ incidents, selectedKey, onSelect }) {
 
   return (
     <div style={{ marginBottom: 'var(--spacing-md)' }}>
-      <label style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', display: 'block', marginBottom: 6 }}>
+      <label
+        htmlFor="explainability-incident-select"
+        style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', display: 'block', marginBottom: 6 }}
+      >
         Select incident to explain:
       </label>
       <select
+        id="explainability-incident-select"
         value={selectedKey ?? ''}
         onChange={e => onSelect(e.target.value)}
         style={{
@@ -113,7 +117,6 @@ function IncidentSelector({ incidents, selectedKey, onSelect }) {
           padding: '7px 12px',
           fontSize: '0.82rem',
           width: '100%',
-          outline: 'none',
           cursor: 'pointer',
         }}
       >
@@ -276,7 +279,10 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
                   <div>
                     <div className="metric-label">Timestamp (UTC)</div>
                     <div style={{ marginTop: 4, fontSize: '0.82rem', fontFamily: 'var(--font-mono)', color: 'var(--color-text-muted)' }}>
-                      {new Date(incident.timestamp_utc).toLocaleString('en-IN', { hour12: false })}
+                      {new Date(incident.timestamp_utc).toLocaleString('en-IN', {
+                        timeZone: 'UTC',
+                        hour12: false,
+                      })}
                     </div>
                   </div>
                   <div>
@@ -343,7 +349,7 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
                   {/* Feature detail cards */}
                   <div className="grid-3 mt-lg">
                     {features.map((f, i) => (
-                      <div key={i} style={{
+                      <div key={f.feature ?? `feature-${i}`} style={{
                         background: 'var(--color-bg-elevated)',
                         borderRadius: 'var(--radius-sm)',
                         border: `1px solid ${i === 0 ? 'rgba(239,68,68,0.3)' : i === 1 ? 'rgba(249,115,22,0.3)' : 'rgba(245,158,11,0.3)'}`,

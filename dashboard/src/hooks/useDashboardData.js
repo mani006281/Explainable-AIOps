@@ -20,31 +20,86 @@ export function useDashboardData() {
   const [refreshCount, setRefreshCount] = useState(0)
 
   const intervalRef = useRef(null)
+  const mountedRef = useRef(false)
+  const activeControllerRef = useRef(null)
+  const activeKindRef = useRef(null)
+  const requestGenRef = useRef(0)
 
-  const fetchAll = useCallback(async () => {
-    // Run all fetches concurrently; isolate failures per endpoint
-    const [h, db, aiops, inc] = await Promise.allSettled([
-      fetchHealth(),
-      fetchDatabaseHealth(),
-      fetchAiopsStatus(),
-      fetchIncidents(100),
-    ])
+  // Track mount lifecycle, abort in-flight polls, and invalidate pending results on unmount
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      requestGenRef.current += 1
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort()
+        activeControllerRef.current = null
+      }
+      activeKindRef.current = null
+    }
+  }, [])
 
-    if (h.status === 'fulfilled') { setHealth(h.value); setHealthError(null) }
-    else { setHealthError(h.reason?.message || 'Unavailable'); setHealth(null) }
+  const fetchAll = useCallback(async ({ force = false, source = 'scheduled' } = {}) => {
+    if (!mountedRef.current) return
 
-    if (db.status === 'fulfilled') { setDbHealth(db.value); setDbError(null) }
-    else { setDbError(db.reason?.message || 'Unavailable'); setDbHealth(null) }
+    if (activeControllerRef.current) {
+      if (!force || activeKindRef.current === 'manual') {
+        return
+      }
+      activeControllerRef.current.abort()
+      activeControllerRef.current = null
+      activeKindRef.current = null
+    }
 
-    if (aiops.status === 'fulfilled') { setAiopsStatus(aiops.value); setAiopsError(null) }
-    else { setAiopsError(aiops.reason?.message || 'Unavailable'); setAiopsStatus(null) }
+    const controller = new AbortController()
+    activeControllerRef.current = controller
+    activeKindRef.current = source
+    const gen = ++requestGenRef.current
 
-    if (inc.status === 'fulfilled') { setIncidents(inc.value); setIncidentsError(null) }
-    else { setIncidentsError(inc.reason?.message || 'Unavailable'); setIncidents(null) }
+    try {
+      // Run all fetches concurrently; isolate failures per endpoint
+      const [h, db, aiops, inc] = await Promise.allSettled([
+        fetchHealth({ signal: controller.signal }),
+        fetchDatabaseHealth({ signal: controller.signal }),
+        fetchAiopsStatus({ signal: controller.signal }),
+        fetchIncidents(100, { signal: controller.signal }),
+      ])
 
-    setLoading(false)
-    setLastRefreshed(new Date())
-    setRefreshCount(c => c + 1)
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestGenRef.current !== gen
+      ) {
+        return
+      }
+
+      const anySucceeded = [h, db, aiops, inc].some(
+        (res) => res.status === 'fulfilled'
+      )
+
+      if (h.status === 'fulfilled') { setHealth(h.value); setHealthError(null) }
+      else { setHealthError(h.reason?.message || 'Unavailable'); setHealth(null) }
+
+      if (db.status === 'fulfilled') { setDbHealth(db.value); setDbError(null) }
+      else { setDbError(db.reason?.message || 'Unavailable'); setDbHealth(null) }
+
+      if (aiops.status === 'fulfilled') { setAiopsStatus(aiops.value); setAiopsError(null) }
+      else { setAiopsError(aiops.reason?.message || 'Unavailable'); setAiopsStatus(null) }
+
+      if (inc.status === 'fulfilled') { setIncidents(inc.value); setIncidentsError(null) }
+      else { setIncidentsError(inc.reason?.message || 'Unavailable'); setIncidents(null) }
+
+      setLoading(false)
+      if (anySucceeded) {
+        setLastRefreshed(new Date())
+        setRefreshCount(c => c + 1)
+      }
+    } finally {
+      if (activeControllerRef.current === controller) {
+        activeControllerRef.current = null
+        activeKindRef.current = null
+      }
+    }
   }, [])
 
   // Initial fetch
@@ -52,17 +107,28 @@ export function useDashboardData() {
     fetchAll()
   }, [fetchAll])
 
-  // Auto-refresh every 5 seconds unless paused
+  // Auto-refresh every 5 seconds unless paused (skips tick if a poll is still active)
   useEffect(() => {
     if (!refreshPaused) {
-      intervalRef.current = setInterval(fetchAll, REFRESH_INTERVAL_MS)
+      intervalRef.current = setInterval(() => {
+        fetchAll()
+      }, REFRESH_INTERVAL_MS)
     }
-    return () => clearInterval(intervalRef.current)
+    return () => {
+      if (intervalRef.current !== null) {
+        clearInterval(intervalRef.current)
+        intervalRef.current = null
+      }
+    }
   }, [fetchAll, refreshPaused])
 
   const manualRefresh = useCallback(() => {
+    if (!mountedRef.current) return
+    if (activeControllerRef.current && activeKindRef.current === 'manual') {
+      return
+    }
     setLoading(true)
-    fetchAll()
+    fetchAll({ force: true, source: 'manual' })
   }, [fetchAll])
 
   const togglePause = useCallback(() => {

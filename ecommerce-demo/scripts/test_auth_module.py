@@ -280,6 +280,90 @@ def test_configuration_and_secret_validation() -> None:
             "Valid enabled AuthConfig loads cleanly with boundary TTL=10080",
         )
 
+    for prod_env in ("production", "prod", " PRODUCTION "):
+        with _isolated_auth_env(
+            {
+                "APP_ENV": prod_env,
+                "AIOPS_AUTH_ENABLED": None,
+                "AIOPS_AUTH_SECRET": _TEST_SECRET,
+            }
+        ):
+            prod_unset_failed = False
+            try:
+                auth.load_auth_config()
+            except auth.AuthConfigurationError:
+                prod_unset_failed = True
+            _assert(
+                prod_unset_failed,
+                f"APP_ENV={prod_env!r} with unset AIOPS_AUTH_ENABLED fails closed",
+            )
+
+        with _isolated_auth_env(
+            {
+                "APP_ENV": prod_env,
+                "AIOPS_AUTH_ENABLED": "false",
+                "AIOPS_AUTH_SECRET": _TEST_SECRET,
+            }
+        ):
+            prod_false_failed = False
+            try:
+                auth.load_auth_config()
+            except auth.AuthConfigurationError:
+                prod_false_failed = True
+            _assert(
+                prod_false_failed,
+                f"APP_ENV={prod_env!r} with AIOPS_AUTH_ENABLED=false fails closed",
+            )
+
+    with _isolated_auth_env(
+        {
+            "APP_ENV": "development",
+            "AIOPS_AUTH_ENABLED": "false",
+            "AIOPS_AUTH_SECRET": None,
+        }
+    ):
+        dev_disabled_cfg = auth.load_auth_config()
+        _assert(
+            dev_disabled_cfg.auth_enabled is False
+            and dev_disabled_cfg.auth_secret is None,
+            "APP_ENV=development with AIOPS_AUTH_ENABLED=false remains allowed",
+        )
+
+    with _isolated_auth_env(
+        {
+            "APP_ENV": "production",
+            "AIOPS_AUTH_ENABLED": "true",
+            "AIOPS_AUTH_SECRET": _TEST_SECRET,
+        }
+    ):
+        prod_valid_cfg = auth.load_auth_config()
+        _assert(
+            prod_valid_cfg.auth_enabled is True
+            and prod_valid_cfg.auth_secret == _TEST_SECRET,
+            "APP_ENV=production with AIOPS_AUTH_ENABLED=true and valid secret loads cleanly",
+        )
+
+    for bad_prod_secret, secret_desc in (
+        (None, "missing"),
+        ("too-short-secret", "short"),
+    ):
+        with _isolated_auth_env(
+            {
+                "APP_ENV": "production",
+                "AIOPS_AUTH_ENABLED": "true",
+                "AIOPS_AUTH_SECRET": bad_prod_secret,
+            }
+        ):
+            prod_bad_secret_failed = False
+            try:
+                auth.load_auth_config()
+            except auth.AuthConfigurationError:
+                prod_bad_secret_failed = True
+            _assert(
+                prod_bad_secret_failed,
+                f"APP_ENV=production with AIOPS_AUTH_ENABLED=true and {secret_desc} secret fails closed",
+            )
+
 
 def test_password_hashing_and_dummy_verification() -> None:
     print("\n[3-5] Argon2id hashing, empty/oversized checks, and dummy verification")

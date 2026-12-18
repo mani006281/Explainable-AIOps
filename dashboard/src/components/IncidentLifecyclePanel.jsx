@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { fetchIncidentDetail, parseApiError, updateIncidentStatus } from '../api/client'
+import { useAuth } from '../context/AuthContext'
 
 const MAX_NOTE_LENGTH = 500
 
@@ -57,6 +58,12 @@ function formatDetailError(err, fallback) {
   const status = err?.status
   const raw = err?.message || fallback
 
+  if (status === 401) {
+    return 'Session expired or unauthorized (401). Please sign in again.'
+  }
+  if (status === 403) {
+    return 'Insufficient permissions (403): access to incident details was denied.'
+  }
   if (status === 404) {
     return `Incident not found or unavailable in persistent storage (404): ${raw}`
   }
@@ -73,6 +80,12 @@ function formatUpdateError(err, fallback) {
   const status = err?.status
   const raw = err?.message || fallback
 
+  if (status === 401) {
+    return 'Session expired or unauthorized (401). Please sign in again.'
+  }
+  if (status === 403) {
+    return 'Insufficient permissions (403): ANALYST or ADMIN role is required to update incident status.'
+  }
   if (status === 409) {
     return `Status conflict (409): ${raw} Refreshing current incident state.`
   }
@@ -88,7 +101,22 @@ function formatUpdateError(err, fallback) {
   return raw
 }
 
+function getActorRoleBadgeClass(actorRole) {
+  switch (String(actorRole || '').toUpperCase()) {
+    case 'ADMIN':
+      return 'badge-danger'
+    case 'ANALYST':
+      return 'badge-info'
+    case 'VIEWER':
+      return 'badge-muted'
+    default:
+      return 'badge-muted'
+  }
+}
+
 export default function IncidentLifecyclePanel({ incidentId, incident = null, onUpdated }) {
+  const { canManageIncidents, isAuthenticated, isAuthDisabled } = useAuth()
+
   const rawId = incidentId !== undefined ? incidentId : incident?.incident_id
   const normalizedId = typeof rawId === 'string'
     ? rawId.trim() || null
@@ -174,7 +202,7 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
   }
 
   const handleRequestTransition = (targetStatus) => {
-    if (submitting || isNonPersistent) return
+    if (!canManageIncidents || submitting || isNonPersistent) return
     setActionError(null)
     setActionSuccess(null)
     setPendingStatus(targetStatus)
@@ -186,7 +214,7 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
   }
 
   const handleConfirmUpdate = async () => {
-    if (!normalizedId || !pendingStatus || submitting || isNonPersistent) return
+    if (!canManageIncidents || !normalizedId || !pendingStatus || submitting || isNonPersistent) return
 
     const trimmedNote = note.trim()
     if (trimmedNote.length > MAX_NOTE_LENGTH) {
@@ -281,7 +309,7 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
     incident?.storage_backend === 'memory_fallback'
   const events = Array.isArray(detail?.events) ? detail.events : []
   const remainingChars = MAX_NOTE_LENGTH - note.length
-  const actionsDisabled = submitting || loadingDetail || isNonPersistent || !currentStatus
+  const actionsDisabled = !canManageIncidents || submitting || loadingDetail || isNonPersistent || !currentStatus
 
   return (
     <div className="card mb-lg">
@@ -301,7 +329,8 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
             Incident Lifecycle &amp; Audit Timeline
           </div>
           <div style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
-            Manage status transitions for <code style={{ color: 'var(--color-info)' }}>{normalizedId}</code>
+            {canManageIncidents ? 'Manage status transitions for ' : 'Inspect lifecycle history for '}
+            <code style={{ color: 'var(--color-info)' }}>{normalizedId}</code>
           </div>
         </div>
 
@@ -310,6 +339,12 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
             <span className={`badge ${getStatusBadgeClass(currentStatus)}`}>
               Status: {currentStatus}
             </span>
+          )}
+          {isAuthenticated && !canManageIncidents && (
+            <span className="badge badge-muted">Read-Only</span>
+          )}
+          {isAuthDisabled && (
+            <span className="badge badge-warning">Dev Mode</span>
           )}
           <button
             type="button"
@@ -406,132 +441,139 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
         </div>
       )}
 
-      {/* Operator Controls */}
-      <div
-        className="mb-lg"
-        style={{
-          padding: 'var(--spacing-md)',
-          background: 'var(--color-bg-elevated)',
-          borderRadius: 'var(--radius-sm)',
-          border: '1px solid var(--color-border-soft)',
-        }}
-      >
-        <div className="mb-sm">
-          <div className="flex-between" style={{ marginBottom: 6, flexWrap: 'wrap', gap: 'var(--spacing-xs)' }}>
-            <label
-              htmlFor="incident-lifecycle-note"
-              style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--color-text-muted)' }}
-            >
-              Operator Investigation Note (optional)
-            </label>
-            <span
-              className="text-mono"
+      {/* Operator Controls (role-gated via AuthContext) */}
+      {canManageIncidents ? (
+        <div
+          className="mb-lg"
+          style={{
+            padding: 'var(--spacing-md)',
+            background: 'var(--color-bg-elevated)',
+            borderRadius: 'var(--radius-sm)',
+            border: '1px solid var(--color-border-soft)',
+          }}
+        >
+          <div className="mb-sm">
+            <div className="flex-between" style={{ marginBottom: 6, flexWrap: 'wrap', gap: 'var(--spacing-xs)' }}>
+              <label
+                htmlFor="incident-lifecycle-note"
+                style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--color-text-muted)' }}
+              >
+                Operator Investigation Note (optional)
+              </label>
+              <span
+                className="text-mono"
+                style={{
+                  fontSize: '0.74rem',
+                  color: remainingChars <= 50 ? 'var(--color-warning)' : 'var(--color-text-dim)',
+                }}
+              >
+                {note.length}/{MAX_NOTE_LENGTH} ({remainingChars} remaining)
+              </span>
+            </div>
+            <textarea
+              id="incident-lifecycle-note"
+              rows={3}
+              maxLength={MAX_NOTE_LENGTH}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              disabled={submitting || isNonPersistent}
+              placeholder="Record triage findings, root-cause leads, or mitigation actions (max 500 characters)…"
               style={{
-                fontSize: '0.74rem',
-                color: remainingChars <= 50 ? 'var(--color-warning)' : 'var(--color-text-dim)',
+                width: '100%',
+                resize: 'vertical',
+                background: 'var(--color-bg)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-sm)',
+                color: 'var(--color-text)',
+                padding: '8px 10px',
+                fontSize: '0.82rem',
+                fontFamily: 'var(--font-sans)',
+              }}
+            />
+          </div>
+
+          {/* Status Transition Buttons */}
+          {currentStatus === 'Resolved' ? (
+            <div style={{ fontSize: '0.8rem', color: 'var(--color-success)' }}>
+              ✓ This incident is <strong>Resolved</strong>. No further lifecycle transitions are permitted.
+            </div>
+          ) : allowedNextStatuses.length > 0 ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 'var(--spacing-sm)' }}>
+              <span style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
+                Transition status:
+              </span>
+              {allowedNextStatuses.map((targetStatus) => (
+                <button
+                  key={targetStatus}
+                  type="button"
+                  className={targetStatus === 'Resolved' ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
+                  disabled={actionsDisabled}
+                  onClick={() => handleRequestTransition(targetStatus)}
+                  aria-label={`Transition incident ${normalizedId} to ${targetStatus}`}
+                >
+                  {targetStatus === 'Acknowledged' ? 'Acknowledge Incident' : 'Resolve Incident'}
+                </button>
+              ))}
+            </div>
+          ) : (
+            !loadingDetail && (
+              <div style={{ fontSize: '0.78rem', color: 'var(--color-text-dim)' }}>
+                No lifecycle transitions available for current state.
+              </div>
+            )
+          )}
+
+          {/* Confirmation Bar */}
+          {pendingStatus && !isNonPersistent && (
+            <div
+              className="mt-md"
+              role="region"
+              aria-label="Confirm status transition"
+              style={{
+                padding: 'var(--spacing-sm) var(--spacing-md)',
+                borderRadius: 'var(--radius-sm)',
+                background: 'rgba(99,102,241,0.1)',
+                border: '1px solid rgba(99,102,241,0.35)',
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 'var(--spacing-sm)',
               }}
             >
-              {note.length}/{MAX_NOTE_LENGTH} ({remainingChars} remaining)
-            </span>
-          </div>
-          <textarea
-            id="incident-lifecycle-note"
-            rows={3}
-            maxLength={MAX_NOTE_LENGTH}
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            disabled={submitting || isNonPersistent}
-            placeholder="Record triage findings, root-cause leads, or mitigation actions (max 500 characters)…"
-            style={{
-              width: '100%',
-              resize: 'vertical',
-              background: 'var(--color-bg)',
-              border: '1px solid var(--color-border)',
-              borderRadius: 'var(--radius-sm)',
-              color: 'var(--color-text)',
-              padding: '8px 10px',
-              fontSize: '0.82rem',
-              fontFamily: 'var(--font-sans)',
-              outline: 'none',
-            }}
-          />
+              <div style={{ fontSize: '0.8rem', color: 'var(--color-text)' }}>
+                Confirm transition from <strong>{currentStatus}</strong> to{' '}
+                <strong>{pendingStatus}</strong>
+                {note.trim() ? ' with your operator note?' : ' without an operator note?'}
+              </div>
+              <div className="flex-center gap-sm">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleCancelConfirmation}
+                  disabled={submitting}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleConfirmUpdate}
+                  disabled={submitting}
+                >
+                  {submitting ? 'Updating…' : `Confirm ${pendingStatus}`}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
-
-        {/* Status Transition Buttons */}
-        {currentStatus === 'Resolved' ? (
-          <div style={{ fontSize: '0.8rem', color: 'var(--color-success)' }}>
-            ✓ This incident is <strong>Resolved</strong>. No further lifecycle transitions are permitted.
-          </div>
-        ) : allowedNextStatuses.length > 0 ? (
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 'var(--spacing-sm)' }}>
-            <span style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
-              Transition status:
-            </span>
-            {allowedNextStatuses.map((targetStatus) => (
-              <button
-                key={targetStatus}
-                type="button"
-                className={targetStatus === 'Resolved' ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
-                disabled={actionsDisabled}
-                onClick={() => handleRequestTransition(targetStatus)}
-                aria-label={`Transition incident ${normalizedId} to ${targetStatus}`}
-              >
-                {targetStatus === 'Acknowledged' ? 'Acknowledge Incident' : 'Resolve Incident'}
-              </button>
-            ))}
-          </div>
-        ) : (
-          !loadingDetail && (
-            <div style={{ fontSize: '0.78rem', color: 'var(--color-text-dim)' }}>
-              No lifecycle transitions available for current state.
-            </div>
-          )
-        )}
-
-        {/* Confirmation Bar */}
-        {pendingStatus && !isNonPersistent && (
-          <div
-            className="mt-md"
-            role="region"
-            aria-label="Confirm status transition"
-            style={{
-              padding: 'var(--spacing-sm) var(--spacing-md)',
-              borderRadius: 'var(--radius-sm)',
-              background: 'rgba(99,102,241,0.1)',
-              border: '1px solid rgba(99,102,241,0.35)',
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 'var(--spacing-sm)',
-            }}
-          >
-            <div style={{ fontSize: '0.8rem', color: 'var(--color-text)' }}>
-              Confirm transition from <strong>{currentStatus}</strong> to{' '}
-              <strong>{pendingStatus}</strong>
-              {note.trim() ? ' with your operator note?' : ' without an operator note?'}
-            </div>
-            <div className="flex-center gap-sm">
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={handleCancelConfirmation}
-                disabled={submitting}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={handleConfirmUpdate}
-                disabled={submitting}
-              >
-                {submitting ? 'Updating…' : `Confirm ${pendingStatus}`}
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+      ) : (
+        <div className="disclaimer-box mb-lg" role="status">
+          <strong>Read-Only View:</strong> Incident status updates and investigation notes require{' '}
+          <span className="text-mono">ANALYST</span> or <span className="text-mono">ADMIN</span>{' '}
+          permissions. You can still review current status and audit attribution below.
+        </div>
+      )}
 
       {/* Audit Timeline */}
       <div>
@@ -563,6 +605,12 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
               const eventKey = evt.event_id ?? `${evt.event_timestamp ?? 'evt'}-${idx}`
               const prevStatus = evt.previous_status
               const nextStatus = evt.new_status
+              const actorId = typeof evt.actor_id === 'string' && evt.actor_id.trim()
+                ? evt.actor_id.trim()
+                : null
+              const actorRole = typeof evt.actor_role === 'string' && evt.actor_role.trim()
+                ? evt.actor_role.trim()
+                : null
 
               return (
                 <div
@@ -618,6 +666,39 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
                     >
                       {formatTimestampUtc(evt.event_timestamp)}
                     </span>
+                  </div>
+
+                  {/* Operator / System Audit Attribution */}
+                  <div
+                    className="mb-sm"
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 'var(--spacing-xs)',
+                      fontSize: '0.75rem',
+                      color: 'var(--color-text-muted)',
+                    }}
+                  >
+                    <span className="text-dim">Actor:</span>
+                    {actorId || actorRole ? (
+                      <>
+                        {actorId && (
+                          <span className="text-mono" style={{ color: 'var(--color-text)' }}>
+                            {actorId}
+                          </span>
+                        )}
+                        {actorRole && (
+                          <span className={`badge ${getActorRoleBadgeClass(actorRole)}`}>
+                            {actorRole}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="badge badge-muted">
+                        {evt.event_type === 'incident_created' ? 'System' : 'System / Unattributed'}
+                      </span>
+                    )}
                   </div>
 
                   <div

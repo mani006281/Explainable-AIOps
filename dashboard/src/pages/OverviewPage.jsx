@@ -102,14 +102,24 @@ export default function OverviewPage({ data, onNavigate }) {
             </div>
             <div>
               <div className="metric-label">Incidents Recorded</div>
-              <div
+              <button
+                type="button"
                 className="metric-value"
-                style={{ fontSize: '1.5rem', color: incidentCount > 0 ? 'var(--color-danger)' : 'var(--color-success)', cursor: 'pointer' }}
+                style={{
+                  fontSize: '1.5rem',
+                  color: incidentCount > 0 ? 'var(--color-danger)' : 'var(--color-success)',
+                  cursor: 'pointer',
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  textAlign: 'left',
+                }}
                 onClick={() => onNavigate('incidents')}
                 title="Click to view incident history"
+                aria-label={`View incident history (${incidentCount} recorded)`}
               >
                 {incidentCount}
-              </div>
+              </button>
             </div>
           </div>
 
@@ -171,10 +181,14 @@ export default function OverviewPage({ data, onNavigate }) {
               <tbody>
                 {incidentList.slice(0, 5).map((inc, i) => {
                   const topFeat = inc.top_contributing_features?.[0]
+                  const rowKey = inc.incident_id ?? `${inc.timestamp_utc ?? 'row'}-${inc.path ?? ''}-${i}`
                   return (
-                    <tr key={i} className="row-anomaly">
+                    <tr key={rowKey} className="row-anomaly">
                       <td className="text-mono" style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
-                        {new Date(inc.timestamp_utc).toLocaleTimeString('en-IN')}
+                        {new Date(inc.timestamp_utc).toLocaleTimeString('en-IN', {
+                          timeZone: 'UTC',
+                          hour12: false,
+                        })}
                       </td>
                       <td className="text-mono" style={{ color: 'var(--color-info)' }}>{inc.path}</td>
                       <td>

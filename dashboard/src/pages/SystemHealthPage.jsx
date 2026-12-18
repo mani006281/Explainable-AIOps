@@ -157,9 +157,9 @@ export default function SystemHealthPage({ data }) {
           <HealthRow
             label="Excluded Paths"
             icon="🚫"
-            value="/health, /health/database, /aiops/status, /aiops/incidents"
+            value="/health, /health/database, /aiops/*"
             color="var(--color-text-muted)"
-            detail="These do not add observations to the rolling window"
+            detail="Monitoring & health routes do not enter the live LSTM window"
           />
           <HealthRow
             label="HTTP OPTIONS"
@@ -171,16 +171,16 @@ export default function SystemHealthPage({ data }) {
           <HealthRow
             label="Incident History"
             icon="📋"
-            value="Max 100 (in-memory)"
+            value="PostgreSQL + fallback"
             color="var(--color-info)"
-            detail="Bounded deque with FIFO eviction, thread-safe"
+            detail="Persistent audit store (max 100 per query, bounded in-memory fallback)"
           />
           <HealthRow
             label="Dashboard Refresh"
             icon="🔄"
             value="Every 5 seconds"
             color="var(--color-success)"
-            detail="Auto-polling GET /aiops/status and /aiops/incidents"
+            detail="Auto-polling /health, /health/database, /aiops/status, and /aiops/incidents"
           />
         </div>
       </div>

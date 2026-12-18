@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { fetchIncidentLogs, parseApiError } from '../api/client'
+import { useAuth } from '../context/AuthContext'
 
 const DEFAULT_WINDOW_SECONDS = 30
 const DEFAULT_LIMIT = 25
@@ -95,6 +96,12 @@ function formatFriendlyError(err) {
   const status = err?.status
   const rawMessage = err?.message || 'Failed to load correlated logs.'
 
+  if (status === 401) {
+    return 'Session expired or unauthorized (401). Please sign in again.'
+  }
+  if (status === 403) {
+    return 'Insufficient permissions (403): manual correlation refresh requires ANALYST or ADMIN role.'
+  }
   if (status === 404) {
     return `Incident logs unavailable (404): ${rawMessage} The incident may not exist in persistent storage.`
   }
@@ -105,33 +112,40 @@ function formatFriendlyError(err) {
 }
 
 export default function IncidentCorrelatedLogs({ incidentId }) {
+  const { canRefreshCorrelations, isAuthenticated, isAuthDisabled } = useAuth()
   const normalizedId = incidentId ?? null
 
   const [queryState, setQueryState] = useState({
     incidentId: normalizedId,
     correlationType: '',
     offset: 0,
-    refresh: true,
+    refreshNonce: 0,
     nonce: 0,
   })
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  const [refreshStatus, setRefreshStatus] = useState(null)
   const [expandedKey, setExpandedKey] = useState(null)
 
   const prevIncidentIdRef = useRef(normalizedId)
+  const refreshingRef = useRef(false)
+  const consumedRefreshNonceRef = useRef(0)
 
   useEffect(() => {
     if (prevIncidentIdRef.current === normalizedId) return
     prevIncidentIdRef.current = normalizedId
+    refreshingRef.current = false
+    consumedRefreshNonceRef.current = 0
     setData(null)
     setError(null)
+    setRefreshStatus(null)
     setExpandedKey(null)
     setQueryState((prev) => ({
       incidentId: normalizedId,
       correlationType: '',
       offset: 0,
-      refresh: true,
+      refreshNonce: 0,
       nonce: prev.nonce + 1,
     }))
   }, [normalizedId])
@@ -142,8 +156,10 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
     }
 
     if (!queryState.incidentId) {
+      refreshingRef.current = false
       setData(null)
       setError(null)
+      setRefreshStatus(null)
       setLoading(false)
       return undefined
     }
@@ -151,14 +167,25 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
     const controller = new AbortController()
     let active = true
 
+    const isExplicitRefresh =
+      queryState.refreshNonce > 0 &&
+      queryState.refreshNonce !== consumedRefreshNonceRef.current
+    if (isExplicitRefresh) {
+      consumedRefreshNonceRef.current = queryState.refreshNonce
+    }
+    const effectiveRefresh = Boolean(canRefreshCorrelations && isExplicitRefresh)
+
     setLoading(true)
     setError(null)
+    if (effectiveRefresh) {
+      setRefreshStatus(null)
+    }
 
     fetchIncidentLogs(
       queryState.incidentId,
       {
         correlation_type: queryState.correlationType || undefined,
-        refresh: queryState.refresh,
+        refresh: effectiveRefresh,
         window_seconds: DEFAULT_WINDOW_SECONDS,
         limit: DEFAULT_LIMIT,
         offset: queryState.offset,
@@ -167,44 +194,66 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
     )
       .then((res) => {
         if (!active) return
+        refreshingRef.current = false
         setData(res)
         setError(null)
+        if (effectiveRefresh && res?.refreshed === true) {
+          const count =
+            typeof res?.total_count === 'number'
+              ? res.total_count
+              : Array.isArray(res?.correlated_logs)
+                ? res.correlated_logs.length
+                : 0
+          setRefreshStatus(
+            `Correlations refreshed (${count} correlated log${count === 1 ? '' : 's'}).`
+          )
+        } else {
+          setRefreshStatus(null)
+        }
         setLoading(false)
       })
       .catch(async (err) => {
         if (!active || err?.name === 'AbortError') return
+        refreshingRef.current = false
         const friendly = err?.status
           ? formatFriendlyError(err)
           : await parseApiError(err, 'Failed to load correlated logs.')
         if (!active) return
+        setRefreshStatus(null)
         setError(friendly)
         setLoading(false)
       })
 
     return () => {
       active = false
+      refreshingRef.current = false
       controller.abort()
     }
-  }, [queryState, normalizedId])
+  }, [queryState, normalizedId, canRefreshCorrelations])
 
   const handleRefresh = () => {
-    if (!normalizedId || loading) return
+    if (!canRefreshCorrelations || !normalizedId || loading || refreshingRef.current) return
+    refreshingRef.current = true
     setExpandedKey(null)
-    setQueryState((prev) => ({
-      ...prev,
-      refresh: true,
-      nonce: prev.nonce + 1,
-    }))
+    setRefreshStatus(null)
+    setQueryState((prev) => {
+      const nextNonce = prev.nonce + 1
+      return {
+        ...prev,
+        refreshNonce: nextNonce,
+        nonce: nextNonce,
+      }
+    })
   }
 
   const handleCorrelationTypeChange = (e) => {
     const nextType = e.target.value
     setExpandedKey(null)
+    setRefreshStatus(null)
     setQueryState((prev) => ({
       ...prev,
       correlationType: nextType,
       offset: 0,
-      refresh: false,
       nonce: prev.nonce + 1,
     }))
   }
@@ -212,10 +261,10 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
   const handlePageChange = (nextOffset) => {
     if (nextOffset < 0 || loading) return
     setExpandedKey(null)
+    setRefreshStatus(null)
     setQueryState((prev) => ({
       ...prev,
       offset: nextOffset,
-      refresh: false,
       nonce: prev.nonce + 1,
     }))
   }
@@ -266,6 +315,12 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
         </div>
 
         <div className="flex-center gap-sm" style={{ flexWrap: 'wrap' }}>
+          {isAuthenticated && !canRefreshCorrelations && (
+            <span className="badge badge-muted">Read-Only</span>
+          )}
+          {isAuthDisabled && (
+            <span className="badge badge-warning">Dev Mode</span>
+          )}
           <select
             aria-label="Filter by correlation type"
             value={queryState.correlationType}
@@ -278,7 +333,6 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
               color: 'var(--color-text)',
               padding: '5px 10px',
               fontSize: '0.78rem',
-              outline: 'none',
               cursor: 'pointer',
             }}
           >
@@ -289,14 +343,17 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
             ))}
           </select>
 
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={handleRefresh}
-            disabled={loading}
-          >
-            {loading ? 'Refreshing…' : '↻ Refresh Correlations'}
-          </button>
+          {canRefreshCorrelations && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={handleRefresh}
+              disabled={loading}
+              aria-busy={loading}
+            >
+              {loading ? 'Refreshing…' : '↻ Refresh Correlations'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -344,9 +401,46 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
         Correlated logs provide supporting operational context. Correlation does not establish that a log entry is the causal root cause of an incident.
       </div>
 
+      {!canRefreshCorrelations && (
+        <div
+          className="mb-md"
+          role="status"
+          style={{
+            padding: 'var(--spacing-xs) var(--spacing-md)',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--color-bg-elevated)',
+            border: '1px solid var(--color-border-soft)',
+            color: 'var(--color-text-muted)',
+            fontSize: '0.77rem',
+          }}
+        >
+          Read-only view: displaying persisted correlated logs. Manual correlation refresh requires{' '}
+          <span className="text-mono">ANALYST</span> or <span className="text-mono">ADMIN</span> permissions.
+        </div>
+      )}
+
+      {/* Refresh Success Banner */}
+      {refreshStatus && !error && (
+        <div
+          className="mb-md"
+          role="status"
+          style={{
+            padding: 'var(--spacing-sm) var(--spacing-md)',
+            borderRadius: 'var(--radius-sm)',
+            background: 'rgba(34,197,94,0.12)',
+            border: '1px solid rgba(34,197,94,0.3)',
+            color: 'var(--color-success)',
+            fontSize: '0.82rem',
+            fontWeight: 500,
+          }}
+        >
+          ✓ {refreshStatus}
+        </div>
+      )}
+
       {/* Error Banner */}
       {error && (
-        <div className="error-banner">
+        <div className="error-banner" role="alert">
           <span>⚠ {error}</span>
         </div>
       )}

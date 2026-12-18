@@ -1,6 +1,9 @@
 // API base URL — in development Vite proxies /health and /aiops to FastAPI
 // In production build, set VITE_API_BASE_URL env variable
-const BASE_URL = import.meta.env.VITE_API_BASE_URL || ''
+const RAW_BASE_URL = typeof import.meta.env.VITE_API_BASE_URL === 'string'
+  ? import.meta.env.VITE_API_BASE_URL.trim()
+  : ''
+const BASE_URL = RAW_BASE_URL.replace(/\/+$/, '')
 
 const DEFAULT_TIMEOUT_MS = 8000
 
@@ -34,6 +37,107 @@ const INCIDENT_LOG_QUERY_KEYS = [
 ]
 
 const MAX_INCIDENT_DESCRIPTION_LENGTH = 500
+const LOGIN_ENDPOINT_PATH = '/aiops/auth/login'
+
+let authTokenProvider = null
+let unauthorizedHandler = null
+
+export function registerAuthTokenProvider(provider) {
+  if (typeof provider === 'function') {
+    authTokenProvider = provider
+    return () => {
+      if (authTokenProvider === provider) {
+        authTokenProvider = null
+      }
+    }
+  }
+  authTokenProvider = null
+  return () => {}
+}
+
+export function registerUnauthorizedHandler(handler) {
+  if (typeof handler === 'function') {
+    unauthorizedHandler = handler
+    return () => {
+      if (unauthorizedHandler === handler) {
+        unauthorizedHandler = null
+      }
+    }
+  }
+  unauthorizedHandler = null
+  return () => {}
+}
+
+function readAuthToken() {
+  if (typeof authTokenProvider !== 'function') {
+    return null
+  }
+  try {
+    const token = authTokenProvider()
+    if (typeof token === 'string') {
+      const trimmed = token.trim()
+      return trimmed || null
+    }
+  } catch {
+    // Ignore provider lookup errors so requests fail safely without masking transport state
+  }
+  return null
+}
+
+function notifyUnauthorized(details) {
+  if (typeof unauthorizedHandler !== 'function') {
+    return
+  }
+  try {
+    unauthorizedHandler(details)
+  } catch {
+    // Prevent callback failures from masking the original 401 response/error
+  }
+}
+
+function normalizeApiPath(url) {
+  if (typeof url !== 'string') return ''
+  let target = url
+  if (BASE_URL && target.startsWith(BASE_URL)) {
+    target = target.slice(BASE_URL.length)
+  }
+  let pathname = ''
+  try {
+    pathname = new URL(target, 'http://localhost').pathname
+  } catch {
+    pathname = target.split('?')[0].split('#')[0]
+  }
+  return pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname
+}
+
+function isAiopsEndpoint(apiPath) {
+  return apiPath === '/aiops' || apiPath.startsWith('/aiops/')
+}
+
+function isLoginEndpoint(apiPath) {
+  return apiPath === LOGIN_ENDPOINT_PATH
+}
+
+function mergeHeaders(baseHeaders, extraHeaders) {
+  if (!baseHeaders && !extraHeaders) return undefined
+  const merged = baseHeaders instanceof Headers
+    ? new Headers(baseHeaders)
+    : new Headers(baseHeaders || undefined)
+  if (extraHeaders) {
+    const extra = extraHeaders instanceof Headers
+      ? extraHeaders
+      : new Headers(extraHeaders)
+    extra.forEach((value, key) => {
+      merged.set(key, value)
+    })
+  }
+  return merged
+}
+
+function hasAnyHeader(headers) {
+  if (!(headers instanceof Headers)) return false
+  return !headers.entries().next().done
+}
 
 function createAbortError(message = 'Request aborted') {
   if (typeof DOMException !== 'undefined') {
@@ -52,12 +156,39 @@ function createTimeoutError(timeoutMs) {
 }
 
 async function fetchWithTimeout(url, options = {}) {
-  const { signal: externalSignal, timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOptions } = options
+  const {
+    signal: externalSignal,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    skipAuth = false,
+    headers: rawHeaders,
+    ...fetchOptions
+  } = options
 
   if (externalSignal?.aborted) {
     throw externalSignal.reason instanceof Error
       ? externalSignal.reason
       : createAbortError()
+  }
+
+  const apiPath = normalizeApiPath(url)
+  const aiopsRoute = isAiopsEndpoint(apiPath)
+  const loginRoute = isLoginEndpoint(apiPath)
+  const shouldSkipAuth = Boolean(skipAuth)
+
+  const headers = mergeHeaders(rawHeaders) || new Headers()
+  if (aiopsRoute && !loginRoute && !shouldSkipAuth && !headers.has('Authorization')) {
+    const token = readAuthToken()
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`)
+    }
+  }
+
+  const requestInit = {
+    ...fetchOptions,
+    signal: undefined,
+  }
+  if (hasAnyHeader(headers)) {
+    requestInit.headers = headers
   }
 
   const controller = new AbortController()
@@ -77,7 +208,14 @@ async function fetchWithTimeout(url, options = {}) {
   }, timeoutMs)
 
   try {
-    return await fetch(url, { ...fetchOptions, signal: controller.signal })
+    const res = await fetch(url, { ...requestInit, signal: controller.signal })
+    if (res.status === 401 && aiopsRoute && !loginRoute && !shouldSkipAuth) {
+      notifyUnauthorized({
+        status: res.status,
+        path: apiPath,
+      })
+    }
+    return res
   } catch (err) {
     if (timedOut) {
       throw createTimeoutError(timeoutMs)
@@ -230,6 +368,19 @@ function buildRequestOptions(options = {}, extraFetchOptions = {}) {
   ) {
     reqOptions.timeoutMs = options.timeoutMs
   }
+  if (extraFetchOptions?.skipAuth === true || options?.skipAuth === true) {
+    reqOptions.skipAuth = true
+  }
+  if (reqOptions.method === undefined && typeof options?.method === 'string' && options.method.trim()) {
+    reqOptions.method = options.method.trim()
+  }
+  if (reqOptions.body === undefined && options?.body !== undefined) {
+    reqOptions.body = options.body
+  }
+  const mergedHeaders = mergeHeaders(extraFetchOptions?.headers, options?.headers)
+  if (mergedHeaders) {
+    reqOptions.headers = mergedHeaders
+  }
   return reqOptions
 }
 
@@ -238,27 +389,69 @@ async function readJsonOrThrow(res) {
     const message = await parseApiError(res, `HTTP ${res.status}`)
     const err = new Error(message)
     err.status = res.status
+    const requestId = res.headers && typeof res.headers.get === 'function'
+      ? res.headers.get('X-Request-ID')
+      : null
+    if (requestId) {
+      err.requestId = requestId
+    }
     throw err
   }
   return res.json()
 }
 
-export async function fetchHealth() {
-  const res = await fetchWithTimeout(`${BASE_URL}/health`)
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
+export async function fetchHealth(options = {}) {
+  const res = await fetchWithTimeout(`${BASE_URL}/health`, buildRequestOptions(options))
+  return readJsonOrThrow(res)
 }
 
-export async function fetchDatabaseHealth() {
-  const res = await fetchWithTimeout(`${BASE_URL}/health/database`)
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
+export async function loginUser(credentials = {}, options = {}) {
+  const rawUsername = credentials && typeof credentials === 'object' ? credentials.username : undefined
+  const rawPassword = credentials && typeof credentials === 'object' ? credentials.password : undefined
+  const username = typeof rawUsername === 'string' ? rawUsername.trim() : ''
+  const password = typeof rawPassword === 'string' ? rawPassword : ''
+
+  if (!username || !password) {
+    throw new Error('Username and password are required.')
+  }
+
+  const res = await fetchWithTimeout(
+    `${BASE_URL}/aiops/auth/login`,
+    buildRequestOptions(options, {
+      method: 'POST',
+      skipAuth: true,
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ username, password }),
+    })
+  )
+  return readJsonOrThrow(res)
 }
 
-export async function fetchAiopsStatus() {
-  const res = await fetchWithTimeout(`${BASE_URL}/aiops/status`)
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
+export async function fetchCurrentUser(options = {}) {
+  const res = await fetchWithTimeout(`${BASE_URL}/aiops/auth/me`, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function logoutUser(options = {}) {
+  const res = await fetchWithTimeout(
+    `${BASE_URL}/aiops/auth/logout`,
+    buildRequestOptions(options, {
+      method: 'POST',
+    })
+  )
+  return readJsonOrThrow(res)
+}
+
+export async function fetchDatabaseHealth(options = {}) {
+  const res = await fetchWithTimeout(`${BASE_URL}/health/database`, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function fetchAiopsStatus(options = {}) {
+  const res = await fetchWithTimeout(`${BASE_URL}/aiops/status`, buildRequestOptions(options))
+  return readJsonOrThrow(res)
 }
 
 export async function fetchIncidents(limitOrParams = 100, options = {}) {
@@ -344,37 +537,18 @@ export async function fetchLogs(params = {}, options = {}) {
   const query = searchParams.toString()
   const url = query ? `${BASE_URL}/aiops/logs?${query}` : `${BASE_URL}/aiops/logs`
 
-  const res = await fetchWithTimeout(url, { signal: options?.signal })
-  if (!res.ok) {
-    const message = await parseApiError(res, `HTTP ${res.status}`)
-    const err = new Error(message)
-    err.status = res.status
-    throw err
-  }
-  return res.json()
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
 }
 
 export async function fetchIncidentLogs(incidentId, params = {}, options = {}) {
-  const cleanedId = typeof incidentId === 'string'
-    ? incidentId.trim()
-    : String(incidentId ?? '').trim()
-
-  if (!cleanedId) {
-    throw new Error('incidentId is required')
-  }
-
+  const cleanedId = normalizeIncidentId(incidentId)
   const encodedId = encodeURIComponent(cleanedId)
   const searchParams = buildSearchParams(params, INCIDENT_LOG_QUERY_KEYS)
   const query = searchParams.toString()
   const basePath = `${BASE_URL}/aiops/incidents/${encodedId}/logs`
   const url = query ? `${basePath}?${query}` : basePath
 
-  const res = await fetchWithTimeout(url, { signal: options?.signal })
-  if (!res.ok) {
-    const message = await parseApiError(res, `HTTP ${res.status}`)
-    const err = new Error(message)
-    err.status = res.status
-    throw err
-  }
-  return res.json()
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
 }

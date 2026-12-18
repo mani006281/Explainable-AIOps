@@ -56,7 +56,6 @@ const INPUT_STYLE = {
   padding: '6px 10px',
   fontSize: '0.8rem',
   width: '100%',
-  outline: 'none',
 }
 
 const LABEL_STYLE = {
