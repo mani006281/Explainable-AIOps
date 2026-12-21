@@ -10,15 +10,31 @@ const DEFAULT_TIMEOUT_MS = 8000
 const LOG_QUERY_KEYS = [
   'q',
   'severity',
+  'severities',
   'service',
   'endpoint',
   'request_id',
+  'status_code',
+  'status_class',
+  'error_type',
+  'source',
+  'method',
+  'min_response_time_ms',
   'start_time',
   'end_time',
   'sort_by',
   'sort_order',
   'limit',
   'offset',
+]
+
+const LOG_SUMMARY_QUERY_KEYS = [
+  'service',
+  'severity',
+  'severities',
+  'start_time',
+  'end_time',
+  'service_limit',
 ]
 
 const INCIDENT_QUERY_KEYS = [
@@ -357,7 +373,19 @@ function buildSearchParams(params, allowedKeys) {
     const value = params[key]
     if (value === undefined || value === null) continue
 
-    if (typeof value === 'string') {
+    if (Array.isArray(value)) {
+      if (key !== 'severities') continue
+      const seen = new Set()
+      for (const item of value) {
+        if (typeof item !== 'string') continue
+        const trimmed = item.trim()
+        if (!trimmed) continue
+        const dedupKey = trimmed.toUpperCase()
+        if (seen.has(dedupKey)) continue
+        seen.add(dedupKey)
+        searchParams.append(key, trimmed)
+      }
+    } else if (typeof value === 'string') {
       const trimmed = value.trim()
       if (trimmed !== '') {
         searchParams.set(key, trimmed)
@@ -661,6 +689,17 @@ export async function fetchLogs(params = {}, options = {}) {
   const searchParams = buildSearchParams(params, LOG_QUERY_KEYS)
   const query = searchParams.toString()
   const url = query ? `${BASE_URL}/aiops/logs?${query}` : `${BASE_URL}/aiops/logs`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function fetchLogSummary(params = {}, options = {}) {
+  const searchParams = buildSearchParams(params, LOG_SUMMARY_QUERY_KEYS)
+  const query = searchParams.toString()
+  const url = query
+    ? `${BASE_URL}/aiops/logs/summary?${query}`
+    : `${BASE_URL}/aiops/logs/summary`
 
   const res = await fetchWithTimeout(url, buildRequestOptions(options))
   return readJsonOrThrow(res)

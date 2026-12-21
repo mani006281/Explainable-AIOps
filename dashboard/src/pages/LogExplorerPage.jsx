@@ -1,51 +1,112 @@
-import { Fragment, useEffect, useState } from 'react'
-import { fetchLogs, parseApiError } from '../api/client'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { fetchLogSummary, fetchLogs, parseApiError } from '../api/client'
+import RefreshBar from '../components/RefreshBar'
 
 const DEFAULT_LIMIT = 50
 const DEFAULT_MAX_OFFSET = 10000
+const DEFAULT_SUMMARY_SERVICE_LIMIT = 20
 
-const SEVERITY_OPTIONS = [
-  { value: '', label: 'All severities' },
-  { value: 'DEBUG', label: 'DEBUG' },
-  { value: 'INFO', label: 'INFO' },
-  { value: 'WARNING', label: 'WARNING' },
-  { value: 'ERROR', label: 'ERROR' },
-  { value: 'CRITICAL', label: 'CRITICAL' },
-]
+const CANONICAL_SEVERITIES = Object.freeze([
+  'DEBUG',
+  'INFO',
+  'WARNING',
+  'ERROR',
+  'CRITICAL',
+])
 
-const SORT_BY_OPTIONS = [
+const STATUS_CLASS_OPTIONS = Object.freeze([
+  { value: '', label: 'All status classes' },
+  { value: '2xx', label: '2xx (Success)' },
+  { value: '3xx', label: '3xx (Redirect)' },
+  { value: '4xx', label: '4xx (Client Error)' },
+  { value: '5xx', label: '5xx (Server Error)' },
+])
+
+const METHOD_SUGGESTIONS = Object.freeze([
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS',
+])
+
+const TIME_PRESET_OPTIONS = Object.freeze([
+  { value: '', label: 'All time', durationMs: null },
+  { value: '15m', label: 'Last 15m', durationMs: 15 * 60 * 1000 },
+  { value: '1h', label: 'Last 1h', durationMs: 60 * 60 * 1000 },
+  { value: '6h', label: 'Last 6h', durationMs: 6 * 60 * 60 * 1000 },
+  { value: '24h', label: 'Last 24h', durationMs: 24 * 60 * 60 * 1000 },
+  { value: '7d', label: 'Last 7d', durationMs: 7 * 24 * 60 * 60 * 1000 },
+  { value: 'custom', label: 'Custom range', durationMs: null },
+])
+
+const AUTO_REFRESH_INTERVAL_OPTIONS = Object.freeze([
+  { value: 0, label: 'Off' },
+  { value: 15, label: '15s' },
+  { value: 30, label: '30s' },
+  { value: 60, label: '60s' },
+])
+
+const SORT_BY_OPTIONS = Object.freeze([
   { value: 'timestamp_utc', label: 'Event Timestamp' },
   { value: 'ingested_at', label: 'Ingested Time' },
   { value: 'severity', label: 'Severity' },
   { value: 'service', label: 'Service' },
   { value: 'status_code', label: 'HTTP Status' },
   { value: 'response_time_ms', label: 'Latency (ms)' },
-]
+])
 
-const SORT_ORDER_OPTIONS = [
+const SORT_ORDER_OPTIONS = Object.freeze([
   { value: 'desc', label: 'Descending' },
   { value: 'asc', label: 'Ascending' },
-]
+])
 
-const PAGE_SIZE_OPTIONS = [25, 50, 100, 200]
+const PAGE_SIZE_OPTIONS = Object.freeze([25, 50, 100, 200])
 
-const INITIAL_DRAFT_FILTERS = {
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
+const HTTP_METHOD_PATTERN = /^[A-Z][A-Z0-9_-]{0,15}$/
+
+const INITIAL_DRAFT_FILTERS = Object.freeze({
   q: '',
-  severity: '',
+  severities: [],
   service: '',
   endpoint: '',
   request_id: '',
+  status_code: '',
+  status_class: '',
+  error_type: '',
+  source: '',
+  method: '',
+  min_response_time_ms: '',
+  timePreset: '',
   start_time: '',
   end_time: '',
-}
+})
 
-const INITIAL_APPLIED_QUERY = {
+const INITIAL_APPLIED_QUERY = Object.freeze({
   ...INITIAL_DRAFT_FILTERS,
   sort_by: 'timestamp_utc',
   sort_order: 'desc',
   limit: DEFAULT_LIMIT,
   offset: 0,
   nonce: 0,
+})
+
+export function createInitialLogExplorerState() {
+  return {
+    draftFilters: {
+      ...INITIAL_DRAFT_FILTERS,
+      severities: [],
+    },
+    appliedQuery: {
+      ...INITIAL_APPLIED_QUERY,
+      severities: [],
+    },
+    autoRefreshSeconds: 0,
+    autoRefreshPaused: false,
+  }
 }
 
 const INPUT_STYLE = {
@@ -77,6 +138,21 @@ function getSeverityBadgeClass(severity) {
     case 'DEBUG':
     default:
       return 'badge-muted'
+  }
+}
+
+function getSeverityColorVar(severity) {
+  switch (String(severity || '').toUpperCase()) {
+    case 'CRITICAL':
+    case 'ERROR':
+      return 'var(--color-danger)'
+    case 'WARNING':
+      return 'var(--color-warning)'
+    case 'INFO':
+      return 'var(--color-info)'
+    case 'DEBUG':
+    default:
+      return 'var(--color-text-muted)'
   }
 }
 
@@ -132,194 +208,557 @@ function formatContextJson(ctx) {
 function hasActiveFilters(query) {
   return Boolean(
     query.q ||
-      query.severity ||
+      (Array.isArray(query.severities) && query.severities.length > 0) ||
       query.service ||
       query.endpoint ||
       query.request_id ||
-      query.start_time ||
-      query.end_time
+      query.status_code ||
+      query.status_class ||
+      query.error_type ||
+      query.source ||
+      query.method ||
+      query.min_response_time_ms !== '' ||
+      query.timePreset
   )
 }
 
-export default function LogExplorerPage() {
-  const [draftFilters, setDraftFilters] = useState(INITIAL_DRAFT_FILTERS)
-  const [appliedQuery, setAppliedQuery] = useState(INITIAL_APPLIED_QUERY)
-  const [data, setData] = useState(null)
+function hasTableOnlyFilters(query) {
+  return Boolean(
+    query.q ||
+      query.endpoint ||
+      query.request_id ||
+      query.status_code ||
+      query.status_class ||
+      query.error_type ||
+      query.source ||
+      query.method ||
+      query.min_response_time_ms !== ''
+  )
+}
+
+function areDraftAndAppliedFiltersEqual(draft, applied) {
+  const draftSev = Array.isArray(draft.severities) ? draft.severities : []
+  const appliedSev = Array.isArray(applied.severities) ? applied.severities : []
+  if (draftSev.length !== appliedSev.length) return false
+  for (let i = 0; i < draftSev.length; i += 1) {
+    if (draftSev[i] !== appliedSev[i]) return false
+  }
+  const scalarKeys = [
+    'q',
+    'service',
+    'endpoint',
+    'request_id',
+    'status_code',
+    'status_class',
+    'error_type',
+    'source',
+    'method',
+    'min_response_time_ms',
+    'timePreset',
+    'start_time',
+    'end_time',
+  ]
+  return scalarKeys.every((key) => String(draft[key] ?? '') === String(applied[key] ?? ''))
+}
+
+function validateDraftFilters(draft) {
+  const reqId = String(draft.request_id || '').trim()
+  if (reqId && !REQUEST_ID_PATTERN.test(reqId)) {
+    return 'Request ID must be 1–64 alphanumeric, ".", "_" or "-" characters.'
+  }
+
+  const rawStatus = String(draft.status_code || '').trim()
+  if (rawStatus) {
+    if (!/^\d+$/.test(rawStatus)) {
+      return 'HTTP Status Code must be a whole number between 100 and 599.'
+    }
+    const parsedStatus = Number(rawStatus)
+    if (!Number.isInteger(parsedStatus) || parsedStatus < 100 || parsedStatus > 599) {
+      return 'HTTP Status Code must be between 100 and 599.'
+    }
+  }
+
+  const rawMethod = String(draft.method || '').trim()
+  if (rawMethod && !HTTP_METHOD_PATTERN.test(rawMethod.toUpperCase())) {
+    return 'HTTP Method must start with a letter and contain 1–16 valid characters (e.g. GET, POST).'
+  }
+
+  const rawLatency = String(draft.min_response_time_ms ?? '').trim()
+  if (rawLatency) {
+    const parsedLatency = Number(rawLatency)
+    if (!Number.isFinite(parsedLatency) || parsedLatency < 0) {
+      return 'Minimum response time must be a non-negative number in milliseconds.'
+    }
+  }
+
+  if (draft.timePreset === 'custom') {
+    const startIso = toUtcIsoString(draft.start_time)
+    const endIso = toUtcIsoString(draft.end_time)
+    if (startIso === null || endIso === null) {
+      return 'Invalid custom start or end time format.'
+    }
+    if (startIso && endIso && new Date(startIso) > new Date(endIso)) {
+      return 'Start time must be earlier than or equal to end time.'
+    }
+  }
+
+  return null
+}
+
+function resolveTimeWindowIso(query, nowMs = Date.now()) {
+  if (!query.timePreset) {
+    return { startIso: undefined, endIso: undefined, error: null }
+  }
+
+  if (query.timePreset === 'custom') {
+    const startIso = toUtcIsoString(query.start_time)
+    const endIso = toUtcIsoString(query.end_time)
+    if (startIso === null || endIso === null) {
+      return { startIso: undefined, endIso: undefined, error: 'Invalid custom start or end time format.' }
+    }
+    if (startIso && endIso && new Date(startIso) > new Date(endIso)) {
+      return {
+        startIso: undefined,
+        endIso: undefined,
+        error: 'Start time must be earlier than or equal to end time.',
+      }
+    }
+    return {
+      startIso: startIso || undefined,
+      endIso: endIso || undefined,
+      error: null,
+    }
+  }
+
+  const presetMeta = TIME_PRESET_OPTIONS.find((opt) => opt.value === query.timePreset)
+  if (!presetMeta || !presetMeta.durationMs) {
+    return { startIso: undefined, endIso: undefined, error: null }
+  }
+
+  return {
+    startIso: new Date(nowMs - presetMeta.durationMs).toISOString(),
+    endIso: new Date(nowMs).toISOString(),
+    error: null,
+  }
+}
+
+function formatMetricCount(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value.toLocaleString('en-IN')
+  }
+  return '—'
+}
+
+export default function LogExplorerPage({ persistedState, onPersistedStateChange }) {
+  const [localState, setLocalState] = useState(createInitialLogExplorerState)
+  const explorerState = persistedState ?? localState
+
+  const updateExplorerState = useCallback(
+    (updater) => {
+      if (typeof onPersistedStateChange === 'function') {
+        onPersistedStateChange(updater)
+      } else {
+        setLocalState(updater)
+      }
+    },
+    [onPersistedStateChange]
+  )
+
+  const {
+    draftFilters,
+    appliedQuery,
+    autoRefreshSeconds = 0,
+    autoRefreshPaused = false,
+  } = explorerState
+
+  const [logsData, setLogsData] = useState(null)
+  const [summaryData, setSummaryData] = useState(null)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
+  const [logsError, setLogsError] = useState(null)
+  const [summaryError, setSummaryError] = useState(null)
+  const [validationError, setValidationError] = useState(null)
   const [expandedKey, setExpandedKey] = useState(null)
+  const [lastRefreshed, setLastRefreshed] = useState(null)
+  const [refreshCount, setRefreshCount] = useState(0)
+
+  const mountedRef = useRef(false)
+  const activeControllerRef = useRef(null)
+  const activeKindRef = useRef(null)
+  const requestGenRef = useRef(0)
+  const appliedQueryRef = useRef(appliedQuery)
+  appliedQueryRef.current = appliedQuery
 
   useEffect(() => {
-    const startIso = toUtcIsoString(appliedQuery.start_time)
-    const endIso = toUtcIsoString(appliedQuery.end_time)
-
-    if (startIso === null || endIso === null) {
-      setError('Invalid start or end time format.')
-      setLoading(false)
-      return undefined
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      requestGenRef.current += 1
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort()
+        activeControllerRef.current = null
+      }
+      activeKindRef.current = null
     }
+  }, [])
 
-    if (startIso && endIso && new Date(startIso) > new Date(endIso)) {
-      setError('Start time must be earlier than or equal to end time.')
-      setLoading(false)
-      return undefined
-    }
+  const executeFetch = useCallback(
+    async (querySnapshot, { force = false, kind = 'manual' } = {}) => {
+      if (!mountedRef.current) return
 
-    const controller = new AbortController()
-    let active = true
+      const { startIso, endIso, error: windowError } = resolveTimeWindowIso(querySnapshot, Date.now())
+      if (windowError) {
+        setValidationError(windowError)
+        setLoading(false)
+        return
+      }
 
-    setLoading(true)
-    setError(null)
+      if (activeControllerRef.current) {
+        if (!force) {
+          // Prevent overlapping scheduled auto-refresh requests
+          return
+        }
+        activeControllerRef.current.abort()
+        activeControllerRef.current = null
+        activeKindRef.current = null
+      }
 
-    fetchLogs(
-      {
-        q: appliedQuery.q,
-        severity: appliedQuery.severity,
-        service: appliedQuery.service,
-        endpoint: appliedQuery.endpoint,
-        request_id: appliedQuery.request_id,
+      const controller = new AbortController()
+      activeControllerRef.current = controller
+      activeKindRef.current = kind
+      const gen = ++requestGenRef.current
+
+      setLoading(true)
+      setLogsError(null)
+      setSummaryError(null)
+
+      const selectedSevs = Array.isArray(querySnapshot.severities)
+        ? querySnapshot.severities
+        : []
+      const rawStatusCode = String(querySnapshot.status_code || '').trim()
+      const rawMinLatency = String(querySnapshot.min_response_time_ms ?? '').trim()
+      const cleanedMethod = String(querySnapshot.method || '').trim().toUpperCase()
+
+      const logsParams = {
+        q: querySnapshot.q,
+        severities: selectedSevs.length > 0 ? selectedSevs : undefined,
+        service: querySnapshot.service,
+        endpoint: querySnapshot.endpoint,
+        request_id: querySnapshot.request_id,
+        status_code: rawStatusCode !== '' ? Number(rawStatusCode) : undefined,
+        status_class: querySnapshot.status_class,
+        error_type: querySnapshot.error_type,
+        source: querySnapshot.source,
+        method: cleanedMethod || undefined,
+        min_response_time_ms: rawMinLatency !== '' ? Number(rawMinLatency) : undefined,
         start_time: startIso,
         end_time: endIso,
-        sort_by: appliedQuery.sort_by,
-        sort_order: appliedQuery.sort_order,
-        limit: appliedQuery.limit,
-        offset: appliedQuery.offset,
-      },
-      { signal: controller.signal }
-    )
-      .then((res) => {
-        if (!active) return
-        setData(res)
-        setError(null)
+        sort_by: querySnapshot.sort_by,
+        sort_order: querySnapshot.sort_order,
+        limit: querySnapshot.limit,
+        offset: querySnapshot.offset,
+      }
+
+      // Summary endpoint supports ONLY service, severity/severities, start_time, end_time, service_limit.
+      const summaryParams = {
+        service: querySnapshot.service,
+        severities: selectedSevs.length > 0 ? selectedSevs : undefined,
+        start_time: startIso,
+        end_time: endIso,
+        service_limit: DEFAULT_SUMMARY_SERVICE_LIMIT,
+      }
+
+      try {
+        const [logsRes, summaryRes] = await Promise.allSettled([
+          fetchLogs(logsParams, { signal: controller.signal }),
+          fetchLogSummary(summaryParams, { signal: controller.signal }),
+        ])
+
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          requestGenRef.current !== gen
+        ) {
+          return
+        }
+
+        let anySucceeded = false
+
+        if (logsRes.status === 'fulfilled') {
+          setLogsData(logsRes.value)
+          setLogsError(null)
+          anySucceeded = true
+        } else if (logsRes.reason?.name !== 'AbortError') {
+          const msg = logsRes.reason?.status
+            ? logsRes.reason.message
+            : await parseApiError(logsRes.reason, 'Failed to fetch logs.')
+          if (!mountedRef.current || requestGenRef.current !== gen) return
+          setLogsError(msg)
+        }
+
+        if (summaryRes.status === 'fulfilled') {
+          setSummaryData(summaryRes.value)
+          setSummaryError(null)
+          anySucceeded = true
+        } else if (summaryRes.reason?.name !== 'AbortError') {
+          const msg = summaryRes.reason?.status
+            ? summaryRes.reason.message
+            : await parseApiError(summaryRes.reason, 'Failed to fetch log summary.')
+          if (!mountedRef.current || requestGenRef.current !== gen) return
+          setSummaryError(msg)
+        }
+
+        if (anySucceeded) {
+          setLastRefreshed(new Date())
+          setRefreshCount((c) => c + 1)
+        }
         setLoading(false)
-      })
-      .catch(async (err) => {
-        if (!active || err?.name === 'AbortError') return
-        const message = err?.status
-          ? err.message
-          : await parseApiError(err, 'Failed to fetch logs.')
-        if (!active) return
-        setError(message)
-        setLoading(false)
-      })
+      } finally {
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null
+          activeKindRef.current = null
+        }
+      }
+    },
+    []
+  )
+
+  useEffect(() => {
+    executeFetch(appliedQuery, { force: true, kind: 'manual' })
+  }, [appliedQuery, executeFetch])
+
+  useEffect(() => {
+    if (!autoRefreshSeconds || autoRefreshSeconds <= 0 || autoRefreshPaused) {
+      return undefined
+    }
+    const timerId = setInterval(() => {
+      executeFetch(appliedQueryRef.current, { force: false, kind: 'scheduled' })
+    }, autoRefreshSeconds * 1000)
 
     return () => {
-      active = false
-      controller.abort()
+      clearInterval(timerId)
     }
-  }, [appliedQuery])
+  }, [autoRefreshSeconds, autoRefreshPaused, executeFetch])
 
   const handleDraftChange = (field) => (e) => {
     const value = e.target.value
-    setDraftFilters((prev) => ({
+    setValidationError(null)
+    updateExplorerState((prev) => ({
       ...prev,
-      [field]: value,
+      draftFilters: {
+        ...prev.draftFilters,
+        [field]: value,
+      },
     }))
   }
 
-  const handleSeverityChange = (e) => {
-    const nextSeverity = e.target.value
-    setExpandedKey(null)
-    setDraftFilters((prev) => ({
+  const handleToggleSeverity = (severity) => {
+    setValidationError(null)
+    updateExplorerState((prev) => {
+      const current = Array.isArray(prev.draftFilters.severities)
+        ? prev.draftFilters.severities
+        : []
+      const exists = current.includes(severity)
+      const nextRaw = exists
+        ? current.filter((item) => item !== severity)
+        : [...current, severity]
+      const ordered = CANONICAL_SEVERITIES.filter((sev) => nextRaw.includes(sev))
+      return {
+        ...prev,
+        draftFilters: {
+          ...prev.draftFilters,
+          severities: ordered,
+        },
+      }
+    })
+  }
+
+  const handleClearSeverities = () => {
+    setValidationError(null)
+    updateExplorerState((prev) => ({
       ...prev,
-      severity: nextSeverity,
+      draftFilters: {
+        ...prev.draftFilters,
+        severities: [],
+      },
     }))
-    setAppliedQuery((prev) => ({
+  }
+
+  const handleTimePresetSelect = (presetValue) => {
+    setValidationError(null)
+    updateExplorerState((prev) => ({
       ...prev,
-      severity: nextSeverity,
-      offset: 0,
-      nonce: prev.nonce + 1,
+      draftFilters: {
+        ...prev.draftFilters,
+        timePreset: presetValue,
+        start_time: presetValue === 'custom' ? prev.draftFilters.start_time : '',
+        end_time: presetValue === 'custom' ? prev.draftFilters.end_time : '',
+      },
+    }))
+  }
+
+  const applyQuickFilterToDraft = (field, rawValue) => {
+    const cleaned = String(rawValue || '').trim()
+    if (!cleaned) return
+    setValidationError(null)
+    updateExplorerState((prev) => ({
+      ...prev,
+      draftFilters: {
+        ...prev.draftFilters,
+        [field]: cleaned,
+      },
     }))
   }
 
   const handleSortByChange = (e) => {
     const nextSortBy = e.target.value
     setExpandedKey(null)
-    setAppliedQuery((prev) => ({
+    updateExplorerState((prev) => ({
       ...prev,
-      sort_by: nextSortBy,
-      offset: 0,
-      nonce: prev.nonce + 1,
+      appliedQuery: {
+        ...prev.appliedQuery,
+        sort_by: nextSortBy,
+        offset: 0,
+        nonce: prev.appliedQuery.nonce + 1,
+      },
     }))
   }
 
   const handleSortOrderChange = (e) => {
     const nextSortOrder = e.target.value
     setExpandedKey(null)
-    setAppliedQuery((prev) => ({
+    updateExplorerState((prev) => ({
       ...prev,
-      sort_order: nextSortOrder,
-      offset: 0,
-      nonce: prev.nonce + 1,
+      appliedQuery: {
+        ...prev.appliedQuery,
+        sort_order: nextSortOrder,
+        offset: 0,
+        nonce: prev.appliedQuery.nonce + 1,
+      },
     }))
   }
 
   const handlePageSizeChange = (e) => {
     const nextLimit = Number(e.target.value) || DEFAULT_LIMIT
     setExpandedKey(null)
-    setAppliedQuery((prev) => ({
+    updateExplorerState((prev) => ({
       ...prev,
-      limit: nextLimit,
-      offset: 0,
-      nonce: prev.nonce + 1,
+      appliedQuery: {
+        ...prev.appliedQuery,
+        limit: nextLimit,
+        offset: 0,
+        nonce: prev.appliedQuery.nonce + 1,
+      },
     }))
   }
 
   const handleApplyFilters = (e) => {
     e.preventDefault()
-
-    const startIso = toUtcIsoString(draftFilters.start_time)
-    const endIso = toUtcIsoString(draftFilters.end_time)
-
-    if (startIso === null || endIso === null) {
-      setError('Invalid start or end time format.')
+    const errorMessage = validateDraftFilters(draftFilters)
+    if (errorMessage) {
+      setValidationError(errorMessage)
       return
     }
 
-    if (startIso && endIso && new Date(startIso) > new Date(endIso)) {
-      setError('Start time must be earlier than or equal to end time.')
-      return
-    }
-
+    setValidationError(null)
     setExpandedKey(null)
-    setAppliedQuery((prev) => ({
-      ...prev,
+
+    const normalizedDraft = {
       ...draftFilters,
-      offset: 0,
-      nonce: prev.nonce + 1,
+      q: String(draftFilters.q || '').trim(),
+      severities: CANONICAL_SEVERITIES.filter((sev) =>
+        (Array.isArray(draftFilters.severities) ? draftFilters.severities : []).includes(sev)
+      ),
+      service: String(draftFilters.service || '').trim(),
+      endpoint: String(draftFilters.endpoint || '').trim(),
+      request_id: String(draftFilters.request_id || '').trim(),
+      status_code: String(draftFilters.status_code || '').trim(),
+      status_class: String(draftFilters.status_class || '').trim(),
+      error_type: String(draftFilters.error_type || '').trim(),
+      source: String(draftFilters.source || '').trim(),
+      method: String(draftFilters.method || '').trim().toUpperCase(),
+      min_response_time_ms: String(draftFilters.min_response_time_ms ?? '').trim(),
+      timePreset: draftFilters.timePreset || '',
+      start_time: draftFilters.timePreset === 'custom' ? String(draftFilters.start_time || '') : '',
+      end_time: draftFilters.timePreset === 'custom' ? String(draftFilters.end_time || '') : '',
+    }
+
+    updateExplorerState((prev) => ({
+      ...prev,
+      draftFilters: normalizedDraft,
+      appliedQuery: {
+        ...prev.appliedQuery,
+        ...normalizedDraft,
+        offset: 0,
+        nonce: prev.appliedQuery.nonce + 1,
+      },
     }))
   }
 
   const handleReset = () => {
-    setError(null)
+    setValidationError(null)
+    setLogsError(null)
+    setSummaryError(null)
     setExpandedKey(null)
-    setDraftFilters(INITIAL_DRAFT_FILTERS)
-    setAppliedQuery((prev) => ({
-      ...INITIAL_APPLIED_QUERY,
-      nonce: prev.nonce + 1,
-    }))
-  }
-
-  const handleRefresh = () => {
-    if (loading) return
-    setExpandedKey(null)
-    setAppliedQuery((prev) => ({
+    updateExplorerState((prev) => ({
       ...prev,
-      nonce: prev.nonce + 1,
+      draftFilters: {
+        ...INITIAL_DRAFT_FILTERS,
+        severities: [],
+      },
+      appliedQuery: {
+        ...INITIAL_APPLIED_QUERY,
+        severities: [],
+        nonce: prev.appliedQuery.nonce + 1,
+      },
     }))
   }
 
-  const logs = Array.isArray(data?.logs) ? data.logs : []
-  const totalCount = typeof data?.total_count === 'number' ? data.total_count : logs.length
+  const handleManualRefresh = () => {
+    if (activeControllerRef.current && activeKindRef.current === 'manual') {
+      return
+    }
+    setExpandedKey(null)
+    executeFetch(appliedQueryRef.current, { force: true, kind: 'manual' })
+  }
+
+  const handleToggleAutoRefreshPause = () => {
+    updateExplorerState((prev) => ({
+      ...prev,
+      autoRefreshPaused: !prev.autoRefreshPaused,
+    }))
+  }
+
+  const handleIntervalChange = (nextSeconds) => {
+    updateExplorerState((prev) => ({
+      ...prev,
+      autoRefreshSeconds: nextSeconds,
+      autoRefreshPaused: nextSeconds <= 0 ? false : prev.autoRefreshPaused,
+    }))
+  }
+
+  const serviceSuggestions = useMemo(() => {
+    const names = new Set()
+    if (Array.isArray(summaryData?.services)) {
+      for (const entry of summaryData.services) {
+        if (entry?.service) names.add(entry.service)
+      }
+    }
+    if (draftFilters.service) names.add(draftFilters.service)
+    if (appliedQuery.service) names.add(appliedQuery.service)
+    return Array.from(names)
+  }, [summaryData, draftFilters.service, appliedQuery.service])
+
+  const logs = Array.isArray(logsData?.logs) ? logsData.logs : []
+  const totalCount = typeof logsData?.total_count === 'number' ? logsData.total_count : logs.length
   const currentLimit =
-    typeof data?.limit === 'number' && data.limit > 0 ? data.limit : appliedQuery.limit
+    typeof logsData?.limit === 'number' && logsData.limit > 0 ? logsData.limit : appliedQuery.limit
   const currentOffset =
-    typeof data?.offset === 'number' && data.offset >= 0 ? data.offset : appliedQuery.offset
+    typeof logsData?.offset === 'number' && logsData.offset >= 0 ? logsData.offset : appliedQuery.offset
   const maxOffset =
-    typeof data?.max_offset === 'number' && data.max_offset >= 0
-      ? data.max_offset
+    typeof logsData?.max_offset === 'number' && logsData.max_offset >= 0
+      ? logsData.max_offset
       : DEFAULT_MAX_OFFSET
-  const hasMore = Boolean(data?.has_more)
+  const hasMore = Boolean(logsData?.has_more)
   const currentPage = Math.floor(currentOffset / currentLimit) + 1
   const totalPages = totalCount > 0 ? Math.ceil(totalCount / currentLimit) : 1
   const prevOffset = Math.max(0, currentOffset - currentLimit)
@@ -331,10 +770,13 @@ export default function LogExplorerPage() {
   const handlePageChange = (targetOffset) => {
     if (loading || targetOffset < 0 || targetOffset > maxOffset) return
     setExpandedKey(null)
-    setAppliedQuery((prev) => ({
+    updateExplorerState((prev) => ({
       ...prev,
-      offset: targetOffset,
-      nonce: prev.nonce + 1,
+      appliedQuery: {
+        ...prev.appliedQuery,
+        offset: targetOffset,
+        nonce: prev.appliedQuery.nonce + 1,
+      },
     }))
   }
 
@@ -342,9 +784,13 @@ export default function LogExplorerPage() {
     setExpandedKey((prev) => (prev === rowKey ? null : rowKey))
   }
 
-  const storageMode = data?.storage_mode || null
+  const storageMode = logsData?.storage_mode || summaryData?.storage_mode || null
   const isMemoryFallback = storageMode === 'memory_fallback'
   const filtersActive = hasActiveFilters(appliedQuery)
+  const tableOnlyFiltersActive = hasTableOnlyFilters(appliedQuery)
+  const pendingDraftChanges = !areDraftAndAppliedFiltersEqual(draftFilters, appliedQuery)
+  const draftSeverities = Array.isArray(draftFilters.severities) ? draftFilters.severities : []
+  const topServices = Array.isArray(summaryData?.services) ? summaryData.services : []
 
   return (
     <div className="page-container">
@@ -352,17 +798,39 @@ export default function LogExplorerPage() {
       <div className="page-header">
         <h1>📜 Log Explorer</h1>
         <p className="subtitle">
-          Search, filter, and inspect ingested application and cloud observability logs.
+          Monitor aggregated log health, filter across services and HTTP attributes, and inspect ingested observability traces.
         </p>
       </div>
 
-      {/* Filter & Query Form */}
-      <form className="card mb-lg" onSubmit={handleApplyFilters}>
+      {/* Auto-Refresh & Manual Refresh Bar */}
+      <RefreshBar
+        lastRefreshed={lastRefreshed}
+        refreshPaused={autoRefreshPaused}
+        refreshCount={refreshCount}
+        onRefresh={handleManualRefresh}
+        onTogglePause={handleToggleAutoRefreshPause}
+        loading={loading}
+        intervalSeconds={autoRefreshSeconds}
+        intervalOptions={AUTO_REFRESH_INTERVAL_OPTIONS}
+        onIntervalChange={handleIntervalChange}
+      />
+
+      {/* Summary KPI Section */}
+      <section className="card mb-lg" aria-label="Log Summary Metrics">
         <div className="flex-between mb-md" style={{ flexWrap: 'wrap', gap: 'var(--spacing-sm)' }}>
           <div className="section-title" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: 'none' }}>
-            Search &amp; Filters
+            Log Summary
           </div>
-          <div className="flex-center gap-sm" style={{ flexWrap: 'wrap' }}>
+          <div className="flex-center gap-sm" style={{ flexWrap: 'wrap', fontSize: '0.75rem' }}>
+            <span className="badge badge-warning">
+              HTTP 4xx: {formatMetricCount(summaryData?.http_4xx_count)}
+            </span>
+            <span className="badge badge-danger">
+              HTTP 5xx: {formatMetricCount(summaryData?.http_5xx_count)}
+            </span>
+            <span className="badge badge-muted">
+              Services: {formatMetricCount(summaryData?.distinct_services)}
+            </span>
             {storageMode && (
               <span
                 className={`badge ${isMemoryFallback ? 'badge-warning' : 'badge-info'}`}
@@ -371,6 +839,103 @@ export default function LogExplorerPage() {
                 Storage: {storageMode}
               </span>
             )}
+          </div>
+        </div>
+
+        <div className="grid-6">
+          <div
+            style={{
+              background: 'var(--color-bg-elevated)',
+              border: '1px solid var(--color-border-soft)',
+              borderRadius: 'var(--radius-sm)',
+              padding: 'var(--spacing-md)',
+            }}
+          >
+            <div className="card-title">Total Logs</div>
+            <div className="metric-value mt-sm" style={{ fontSize: '1.55rem', color: 'var(--color-text)' }}>
+              {formatMetricCount(summaryData?.total_logs)}
+            </div>
+            <div className="metric-label">matching summary scope</div>
+          </div>
+
+          {CANONICAL_SEVERITIES.map((sev) => (
+            <div
+              key={sev}
+              style={{
+                background: 'var(--color-bg-elevated)',
+                border: '1px solid var(--color-border-soft)',
+                borderRadius: 'var(--radius-sm)',
+                padding: 'var(--spacing-md)',
+              }}
+            >
+              <div className="card-title">{sev}</div>
+              <div
+                className="metric-value mt-sm"
+                style={{ fontSize: '1.55rem', color: getSeverityColorVar(sev) }}
+              >
+                {formatMetricCount(summaryData?.severity_counts?.[sev])}
+              </div>
+              <div className="metric-label">severity count</div>
+            </div>
+          ))}
+        </div>
+
+        {tableOnlyFiltersActive && (
+          <div
+            className="disclaimer-box mt-md"
+            role="note"
+          >
+            <strong>Summary scope:</strong> Summary KPI cards and service counts reflect{' '}
+            <em>Service</em>, <em>Severity</em>, and <em>Time Range</em> only. Table-only filters
+            (keyword, endpoint, request ID, HTTP status, error type, source, method, or latency) narrow
+            the log table below without altering summary metrics.
+          </div>
+        )}
+
+        {summaryError && (
+          <div className="error-banner mt-md" style={{ marginBottom: 0 }}>
+            <span>⚠ Summary unavailable: {summaryError}</span>
+          </div>
+        )}
+
+        {topServices.length > 0 && (
+          <div className="mt-md" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 'var(--spacing-xs)' }}>
+            <span className="text-dim" style={{ fontSize: '0.74rem', marginRight: 4 }}>
+              Top Services (click to stage filter):
+            </span>
+            {topServices.slice(0, 8).map((svc) => {
+              const isDraftSelected = draftFilters.service === svc.service
+              return (
+                <button
+                  key={svc.service}
+                  type="button"
+                  className={`filter-chip${isDraftSelected ? ' active' : ''}`}
+                  onClick={() => applyQuickFilterToDraft('service', svc.service)}
+                  title={`Stage service filter "${svc.service}" (${svc.count} logs, ${svc.error_count} errors)`}
+                >
+                  <span className="text-mono">{svc.service}</span>
+                  <span className="text-dim">({svc.count})</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Filter & Query Form */}
+      <form className="card mb-lg" onSubmit={handleApplyFilters} noValidate>
+        <div className="flex-between mb-md" style={{ flexWrap: 'wrap', gap: 'var(--spacing-sm)' }}>
+          <div className="flex-center gap-sm" style={{ flexWrap: 'wrap' }}>
+            <div className="section-title" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: 'none' }}>
+              Search &amp; Filters
+            </div>
+            {pendingDraftChanges && (
+              <span className="badge badge-warning" title="Click Apply Filters to run updated draft filters">
+                Unapplied draft changes
+              </span>
+            )}
+          </div>
+          <div className="flex-center gap-sm" style={{ flexWrap: 'wrap' }}>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
@@ -380,24 +945,75 @@ export default function LogExplorerPage() {
               Reset
             </button>
             <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={handleRefresh}
-              disabled={loading}
-            >
-              {loading ? 'Loading…' : '↻ Refresh'}
-            </button>
-            <button
               type="submit"
               className="btn btn-primary btn-sm"
               disabled={loading}
             >
-              Apply Filters
+              {loading ? 'Applying…' : 'Apply Filters'}
             </button>
           </div>
         </div>
 
-        {/* Row 1: Keyword, Severity, Service, Endpoint */}
+        {/* Multi-Severity Selection */}
+        <div className="mb-md">
+          <span style={LABEL_STYLE}>Severities (multi-select)</span>
+          <div className="flex-center gap-xs" style={{ flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className={`filter-chip${draftSeverities.length === 0 ? ' active' : ''}`}
+              aria-pressed={draftSeverities.length === 0}
+              onClick={handleClearSeverities}
+            >
+              All Severities
+            </button>
+            {CANONICAL_SEVERITIES.map((sev) => {
+              const selected = draftSeverities.includes(sev)
+              return (
+                <button
+                  key={sev}
+                  type="button"
+                  className={`filter-chip${selected ? ' active' : ''}`}
+                  aria-pressed={selected}
+                  onClick={() => handleToggleSeverity(sev)}
+                >
+                  <span
+                    style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: '50%',
+                      background: getSeverityColorVar(sev),
+                      display: 'inline-block',
+                    }}
+                  />
+                  {sev}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Time Range Presets */}
+        <div className="mb-md">
+          <span style={LABEL_STYLE}>Time Range Preset</span>
+          <div className="flex-center gap-xs" style={{ flexWrap: 'wrap' }}>
+            {TIME_PRESET_OPTIONS.map((preset) => {
+              const active = (draftFilters.timePreset || '') === preset.value
+              return (
+                <button
+                  key={preset.value || 'all-time'}
+                  type="button"
+                  className={`filter-chip${active ? ' active' : ''}`}
+                  aria-pressed={active}
+                  onClick={() => handleTimePresetSelect(preset.value)}
+                >
+                  {preset.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Row 1: Keyword, Service, Endpoint, Request ID */}
         <div className="grid-4 mb-md">
           <div>
             <label htmlFor="log-filter-q" style={LABEL_STYLE}>
@@ -415,36 +1031,24 @@ export default function LogExplorerPage() {
           </div>
 
           <div>
-            <label htmlFor="log-filter-severity" style={LABEL_STYLE}>
-              Severity
-            </label>
-            <select
-              id="log-filter-severity"
-              value={draftFilters.severity}
-              onChange={handleSeverityChange}
-              style={{ ...INPUT_STYLE, cursor: 'pointer' }}
-            >
-              {SEVERITY_OPTIONS.map((opt) => (
-                <option key={opt.value || 'all'} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
             <label htmlFor="log-filter-service" style={LABEL_STYLE}>
               Service
             </label>
             <input
               id="log-filter-service"
               type="text"
+              list="log-service-suggestions"
               maxLength={64}
-              placeholder="e.g. ecommerce-demo"
+              placeholder="e.g. orders-service"
               value={draftFilters.service}
               onChange={handleDraftChange('service')}
               style={INPUT_STYLE}
             />
+            <datalist id="log-service-suggestions">
+              {serviceSuggestions.map((svcName) => (
+                <option key={svcName} value={svcName} />
+              ))}
+            </datalist>
           </div>
 
           <div>
@@ -461,10 +1065,7 @@ export default function LogExplorerPage() {
               style={INPUT_STYLE}
             />
           </div>
-        </div>
 
-        {/* Row 2: Request ID, Start Time, End Time */}
-        <div className="grid-3 mb-md">
           <div>
             <label htmlFor="log-filter-request-id" style={LABEL_STYLE}>
               Request ID
@@ -479,41 +1080,118 @@ export default function LogExplorerPage() {
               style={INPUT_STYLE}
             />
           </div>
+        </div>
 
+        {/* Row 2: HTTP Status Code, Status Class, Method, Min Latency */}
+        <div className="grid-4 mb-md">
           <div>
-            <label htmlFor="log-filter-start-time" style={LABEL_STYLE}>
-              Start Time (Local time, converted to UTC)
+            <label htmlFor="log-filter-status-code" style={LABEL_STYLE}>
+              HTTP Status Code
             </label>
             <input
-              id="log-filter-start-time"
-              type="datetime-local"
-              step="1"
-              value={draftFilters.start_time}
-              onChange={handleDraftChange('start_time')}
+              id="log-filter-status-code"
+              type="number"
+              min={100}
+              max={599}
+              step={1}
+              placeholder="100–599 (e.g. 504)"
+              value={draftFilters.status_code}
+              onChange={handleDraftChange('status_code')}
               style={INPUT_STYLE}
             />
           </div>
 
           <div>
-            <label htmlFor="log-filter-end-time" style={LABEL_STYLE}>
-              End Time (Local time, converted to UTC)
+            <label htmlFor="log-filter-status-class" style={LABEL_STYLE}>
+              HTTP Status Class
+            </label>
+            <select
+              id="log-filter-status-class"
+              value={draftFilters.status_class}
+              onChange={handleDraftChange('status_class')}
+              style={{ ...INPUT_STYLE, cursor: 'pointer' }}
+            >
+              {STATUS_CLASS_OPTIONS.map((opt) => (
+                <option key={opt.value || 'all-status-class'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="log-filter-method" style={LABEL_STYLE}>
+              HTTP Method
             </label>
             <input
-              id="log-filter-end-time"
-              type="datetime-local"
-              step="1"
-              value={draftFilters.end_time}
-              onChange={handleDraftChange('end_time')}
+              id="log-filter-method"
+              type="text"
+              list="log-method-suggestions"
+              maxLength={16}
+              placeholder="e.g. GET, POST"
+              value={draftFilters.method}
+              onChange={handleDraftChange('method')}
+              style={INPUT_STYLE}
+            />
+            <datalist id="log-method-suggestions">
+              {METHOD_SUGGESTIONS.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+          </div>
+
+          <div>
+            <label htmlFor="log-filter-min-latency" style={LABEL_STYLE}>
+              Min Latency (ms)
+            </label>
+            <input
+              id="log-filter-min-latency"
+              type="number"
+              min={0}
+              step="any"
+              placeholder="e.g. 500"
+              value={draftFilters.min_response_time_ms}
+              onChange={handleDraftChange('min_response_time_ms')}
               style={INPUT_STYLE}
             />
           </div>
         </div>
 
-        {/* Row 3: Sort By, Sort Order, Page Size */}
-        <div className="grid-3">
+        {/* Row 3: Error Type, Source, Sort & Page Size */}
+        <div className="grid-4 mb-md">
+          <div>
+            <label htmlFor="log-filter-error-type" style={LABEL_STYLE}>
+              Error Type
+            </label>
+            <input
+              id="log-filter-error-type"
+              type="text"
+              maxLength={128}
+              placeholder="e.g. TimeoutError"
+              value={draftFilters.error_type}
+              onChange={handleDraftChange('error_type')}
+              style={INPUT_STYLE}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="log-filter-source" style={LABEL_STYLE}>
+              Source
+            </label>
+            <input
+              id="log-filter-source"
+              type="text"
+              maxLength={32}
+              placeholder="e.g. cloud_api"
+              value={draftFilters.source}
+              onChange={handleDraftChange('source')}
+              style={INPUT_STYLE}
+            />
+          </div>
+
           <div>
             <label htmlFor="log-sort-by" style={LABEL_STYLE}>
-              Sort By
+              Sort By (applies immediately)
             </label>
             <select
               id="log-sort-by"
@@ -529,42 +1207,77 @@ export default function LogExplorerPage() {
             </select>
           </div>
 
-          <div>
-            <label htmlFor="log-sort-order" style={LABEL_STYLE}>
-              Sort Order
-            </label>
-            <select
-              id="log-sort-order"
-              value={appliedQuery.sort_order}
-              onChange={handleSortOrderChange}
-              style={{ ...INPUT_STYLE, cursor: 'pointer' }}
-            >
-              {SORT_ORDER_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          <div className="grid-2" style={{ gap: 'var(--spacing-sm)' }}>
+            <div>
+              <label htmlFor="log-sort-order" style={LABEL_STYLE}>
+                Order
+              </label>
+              <select
+                id="log-sort-order"
+                value={appliedQuery.sort_order}
+                onChange={handleSortOrderChange}
+                style={{ ...INPUT_STYLE, cursor: 'pointer' }}
+              >
+                {SORT_ORDER_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <div>
-            <label htmlFor="log-page-size" style={LABEL_STYLE}>
-              Page Size
-            </label>
-            <select
-              id="log-page-size"
-              value={appliedQuery.limit}
-              onChange={handlePageSizeChange}
-              style={{ ...INPUT_STYLE, cursor: 'pointer' }}
-            >
-              {PAGE_SIZE_OPTIONS.map((size) => (
-                <option key={size} value={size}>
-                  {size} logs per page
-                </option>
-              ))}
-            </select>
+            <div>
+              <label htmlFor="log-page-size" style={LABEL_STYLE}>
+                Page Size
+              </label>
+              <select
+                id="log-page-size"
+                value={appliedQuery.limit}
+                onChange={handlePageSizeChange}
+                style={{ ...INPUT_STYLE, cursor: 'pointer' }}
+              >
+                {PAGE_SIZE_OPTIONS.map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
+
+        {/* Custom Time Range Inputs */}
+        {draftFilters.timePreset === 'custom' && (
+          <div className="grid-2">
+            <div>
+              <label htmlFor="log-filter-start-time" style={LABEL_STYLE}>
+                Custom Start Time (Local time, converted to UTC)
+              </label>
+              <input
+                id="log-filter-start-time"
+                type="datetime-local"
+                step="1"
+                value={draftFilters.start_time}
+                onChange={handleDraftChange('start_time')}
+                style={INPUT_STYLE}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="log-filter-end-time" style={LABEL_STYLE}>
+                Custom End Time (Local time, converted to UTC)
+              </label>
+              <input
+                id="log-filter-end-time"
+                type="datetime-local"
+                step="1"
+                value={draftFilters.end_time}
+                onChange={handleDraftChange('end_time')}
+                style={INPUT_STYLE}
+              />
+            </div>
+          </div>
+        )}
       </form>
 
       {/* Memory Fallback Warning */}
@@ -589,20 +1302,36 @@ export default function LogExplorerPage() {
         </div>
       )}
 
-      {/* Error Banner */}
-      {error && (
-        <div className="error-banner">
-          <span>⚠ {error}</span>
+      {/* Validation & API Error Banners */}
+      {validationError && (
+        <div className="error-banner" role="alert">
+          <span>⚠ Filter validation error: {validationError}</span>
+        </div>
+      )}
+
+      {logsError && (
+        <div className="error-banner" role="alert">
+          <span>⚠ {logsError}</span>
         </div>
       )}
 
       {/* Results Card */}
       <div className="card">
         <div className="flex-between mb-md" style={{ flexWrap: 'wrap', gap: 'var(--spacing-sm)' }}>
-          <div className="section-title" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: 'none' }}>
-            Log Results
+          <div className="flex-center gap-sm" style={{ flexWrap: 'wrap' }}>
+            <div className="section-title" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: 'none' }}>
+              Log Results
+            </div>
+            {loading && logsData && (
+              <span className="badge badge-info">Refreshing…</span>
+            )}
+            {validationError && logsData && (
+              <span className="badge badge-warning">
+                Showing previous valid query (invalid draft not applied)
+              </span>
+            )}
           </div>
-          {data && (
+          {logsData && (
             <div style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
               {logs.length > 0 ? (
                 <>
@@ -622,46 +1351,44 @@ export default function LogExplorerPage() {
           )}
         </div>
 
-        {loading && !data ? (
+        {loading && !logsData ? (
           <div className="loading-state">
             <div className="spinner" />
             <span>Loading logs…</span>
           </div>
-        ) : !error && logs.length === 0 ? (
-          <>
-            <div className="empty-state">
-              <div className="empty-icon">📜</div>
-              <p>
-                {currentOffset > 0
-                  ? 'No logs found on this page.'
-                  : filtersActive
-                    ? 'No logs matched your active search or filter criteria.'
-                    : 'No logs have been ingested yet.'}
-              </p>
-              <div className="flex-center gap-sm mt-md" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
-                {currentOffset > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    aria-label="Go to previous log page"
-                    disabled={!canGoPrev}
-                    onClick={() => handlePageChange(prevOffset)}
-                  >
-                    ← Previous
-                  </button>
-                )}
-                {filtersActive && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={handleReset}
-                  >
-                    Reset Filters
-                  </button>
-                )}
-              </div>
+        ) : !logsError && logs.length === 0 ? (
+          <div className="empty-state">
+            <div className="empty-icon">📜</div>
+            <p>
+              {currentOffset > 0
+                ? 'No logs found on this page.'
+                : filtersActive
+                  ? 'No logs matched your active search or filter criteria.'
+                  : 'No logs have been ingested yet.'}
+            </p>
+            <div className="flex-center gap-sm mt-md" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
+              {currentOffset > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  aria-label="Go to previous log page"
+                  disabled={!canGoPrev}
+                  onClick={() => handlePageChange(prevOffset)}
+                >
+                  ← Previous
+                </button>
+              )}
+              {filtersActive && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleReset}
+                >
+                  Reset Filters
+                </button>
+              )}
             </div>
-          </>
+          </div>
         ) : logs.length > 0 ? (
           <>
             <div className="data-table-wrapper">
@@ -713,8 +1440,24 @@ export default function LogExplorerPage() {
                               {log.severity || 'INFO'}
                             </span>
                           </td>
-                          <td className="text-mono" style={{ fontSize: '0.78rem' }}>
-                            {log.service || '—'}
+                          <td
+                            className="text-mono"
+                            style={{ fontSize: '0.78rem' }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {log.service ? (
+                              <button
+                                type="button"
+                                className="inline-filter-link"
+                                title={`Stage service filter "${log.service}" (click Apply Filters to search)`}
+                                aria-label={`Stage service filter ${log.service}`}
+                                onClick={() => applyQuickFilterToDraft('service', log.service)}
+                              >
+                                {log.service}
+                              </button>
+                            ) : (
+                              '—'
+                            )}
                           </td>
                           <td
                             className="text-mono"
@@ -749,8 +1492,21 @@ export default function LogExplorerPage() {
                               whiteSpace: 'nowrap',
                             }}
                             title={log.request_id || ''}
+                            onClick={(e) => e.stopPropagation()}
                           >
-                            {log.request_id || '—'}
+                            {log.request_id ? (
+                              <button
+                                type="button"
+                                className="inline-filter-link"
+                                title={`Stage request ID filter "${log.request_id}" (click Apply Filters to trace)`}
+                                aria-label={`Stage request ID filter ${log.request_id}`}
+                                onClick={() => applyQuickFilterToDraft('request_id', log.request_id)}
+                              >
+                                {log.request_id}
+                              </button>
+                            ) : (
+                              '—'
+                            )}
                           </td>
                           <td
                             style={{

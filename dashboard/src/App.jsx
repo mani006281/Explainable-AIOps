@@ -4,7 +4,7 @@ import OverviewPage from './pages/OverviewPage'
 import AnomalyMonitorPage from './pages/AnomalyMonitorPage'
 import IncidentsPage from './pages/IncidentsPage'
 import ExplainabilityPage from './pages/ExplainabilityPage'
-import LogExplorerPage from './pages/LogExplorerPage'
+import LogExplorerPage, { createInitialLogExplorerState } from './pages/LogExplorerPage'
 import SystemHealthPage from './pages/SystemHealthPage'
 import AdminUsersPage from './pages/AdminUsersPage'
 import LoginPage from './pages/LoginPage'
@@ -17,6 +17,7 @@ function AuthenticatedDashboard() {
   const [activePage, setActivePage] = useState('overview')
   const [selectedIncident, setSelectedIncident] = useState(null)
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
+  const [logExplorerState, setLogExplorerState] = useState(createInitialLogExplorerState)
 
   const canChangePassword =
     isAuthenticated && !isAuthDisabled && DASHBOARD_ROLES.includes(role)
@@ -57,7 +58,12 @@ function AuthenticatedDashboard() {
       case 'explainability':
         return <ExplainabilityPage data={dashboardData} preSelectedIncident={selectedIncident} />
       case 'logs':
-        return <LogExplorerPage />
+        return (
+          <LogExplorerPage
+            persistedState={logExplorerState}
+            onPersistedStateChange={setLogExplorerState}
+          />
+        )
       case 'health':
         return <SystemHealthPage data={dashboardData} />
       case 'admin':
