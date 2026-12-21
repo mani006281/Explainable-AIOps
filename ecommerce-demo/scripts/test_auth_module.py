@@ -76,15 +76,24 @@ def _new_isolated_sqlite_engine():
     return engine
 
 
+_auth_env_depth = 0
+
+
 @contextmanager
 def _isolated_auth_env(overrides: dict[str, str | None]):
+    global _auth_env_depth
     keys = set(overrides.keys()) | {
+        "APP_ENV",
         "AIOPS_AUTH_ENABLED",
         "AIOPS_AUTH_SECRET",
         "AIOPS_AUTH_TOKEN_TTL_MINUTES",
     }
     saved = {k: os.environ.get(k) for k in keys}
+    entered_depth = _auth_env_depth
+    _auth_env_depth += 1
     try:
+        if entered_depth == 0 and "APP_ENV" not in overrides:
+            os.environ.pop("APP_ENV", None)
         for k, v in overrides.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -92,6 +101,7 @@ def _isolated_auth_env(overrides: dict[str, str | None]):
                 os.environ[k] = v
         yield
     finally:
+        _auth_env_depth -= 1
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -191,6 +201,7 @@ def test_configuration_and_secret_validation() -> None:
     print("\n[1-2] Auth configuration & missing/weak secret fail-closed enforcement")
     with _isolated_auth_env(
         {
+            "APP_ENV": None,
             "AIOPS_AUTH_ENABLED": None,
             "AIOPS_AUTH_SECRET": None,
             "AIOPS_AUTH_TOKEN_TTL_MINUTES": None,
@@ -364,6 +375,101 @@ def test_configuration_and_secret_validation() -> None:
                 f"APP_ENV=production with AIOPS_AUTH_ENABLED=true and {secret_desc} secret fails closed",
             )
 
+    for staging_env in ("staging", " STAGING "):
+        for auth_val in (None, "false"):
+            with _isolated_auth_env(
+                {
+                    "APP_ENV": staging_env,
+                    "AIOPS_AUTH_ENABLED": auth_val,
+                    "AIOPS_AUTH_SECRET": _TEST_SECRET,
+                }
+            ):
+                staging_failed = False
+                try:
+                    auth.load_auth_config()
+                except auth.AuthConfigurationError:
+                    staging_failed = True
+                _assert(
+                    staging_failed,
+                    f"APP_ENV={staging_env!r} with AIOPS_AUTH_ENABLED={auth_val!r} fails closed",
+                )
+
+        with _isolated_auth_env(
+            {
+                "APP_ENV": staging_env,
+                "AIOPS_AUTH_ENABLED": "true",
+                "AIOPS_AUTH_SECRET": _TEST_SECRET,
+            }
+        ):
+            staging_cfg = auth.load_auth_config()
+            _assert(
+                staging_cfg.auth_enabled is True
+                and staging_cfg.auth_secret == _TEST_SECRET,
+                f"APP_ENV={staging_env!r} with AIOPS_AUTH_ENABLED=true and valid secret loads cleanly",
+            )
+
+    for local_env, expected_norm in (
+        (None, ""),
+        ("", ""),
+        ("   ", ""),
+        ("development", "development"),
+        (" DEVELOPMENT ", "development"),
+        ("test", "test"),
+        ("testing", "testing"),
+        (" TeStInG ", "testing"),
+    ):
+        for auth_val in (None, "false"):
+            with _isolated_auth_env(
+                {
+                    "APP_ENV": local_env,
+                    "AIOPS_AUTH_ENABLED": auth_val,
+                    "AIOPS_AUTH_SECRET": None,
+                }
+            ):
+                norm_env = auth.load_app_env()
+                local_cfg = auth.load_auth_config()
+                _assert(
+                    norm_env == expected_norm
+                    and local_cfg.auth_enabled is False
+                    and local_cfg.auth_secret is None,
+                    f"APP_ENV={local_env!r} (norm={expected_norm!r}) preserves local behavior "
+                    f"with AIOPS_AUTH_ENABLED={auth_val!r}",
+                )
+
+    for unknown_env in ("producton", "stage", "local"):
+        for auth_val, secret_val in (
+            (None, None),
+            ("false", None),
+            ("true", _TEST_SECRET),
+        ):
+            with _isolated_auth_env(
+                {
+                    "APP_ENV": unknown_env,
+                    "AIOPS_AUTH_ENABLED": auth_val,
+                    "AIOPS_AUTH_SECRET": secret_val,
+                }
+            ):
+                unknown_cfg_failed = False
+                try:
+                    auth.load_auth_config()
+                except auth.AuthConfigurationError:
+                    unknown_cfg_failed = True
+                _assert(
+                    unknown_cfg_failed,
+                    f"Unknown APP_ENV={unknown_env!r} fails closed in load_auth_config() "
+                    f"(AIOPS_AUTH_ENABLED={auth_val!r})",
+                )
+
+                unknown_cors_failed = False
+                try:
+                    auth.load_cors_origins()
+                except auth.AuthConfigurationError:
+                    unknown_cors_failed = True
+                _assert(
+                    unknown_cors_failed,
+                    f"Unknown APP_ENV={unknown_env!r} fails closed in load_cors_origins()",
+                )
+
 
 def test_password_hashing_and_dummy_verification() -> None:
     print("\n[3-5] Argon2id hashing, empty/oversized checks, and dummy verification")
@@ -468,19 +574,76 @@ def test_user_lifecycle_and_log_safety() -> None:
                 ).scalar_one()
                 _assert(row.last_login_at is not None, "Successful login updates last_login_at")
 
-            auth.set_user_active(admin["user_id"], False)
-            inactive_rejected = False
-            try:
-                auth.authenticate_user("alice_admin", secret_pw)
-            except auth.InactiveAccountError:
-                inactive_rejected = True
-            _assert(inactive_rejected, "Inactive user rejected during authenticate_user()")
+            backup_admin_pw = "Backup-Admin-Pass-987!"
+            backup_admin = auth.create_user(
+                "backup_admin", "Backup Admin", backup_admin_pw, "ADMIN"
+            )
+
+            with _isolated_auth_env(
+                {"AIOPS_AUTH_ENABLED": "true", "AIOPS_AUTH_SECRET": _TEST_SECRET}
+            ):
+                pre_deactivation_tok = auth.create_access_token(admin)["access_token"]
+
+                deactivated = auth.set_user_active(
+                    admin["user_id"],
+                    False,
+                    actor_id=backup_admin["user_id"],
+                    actor_role="ADMIN",
+                )
+                _assert(
+                    deactivated["is_active"] is False
+                    and deactivated["token_version"] == 2,
+                    "Deactivating ADMIN with another active ADMIN available increments token_version",
+                )
+
+                inactive_rejected = False
+                try:
+                    auth.authenticate_user("alice_admin", secret_pw)
+                except auth.InactiveAccountError:
+                    inactive_rejected = True
+                _assert(inactive_rejected, "Inactive user rejected during authenticate_user()")
+
+                inactive_tok_rejected = False
+                try:
+                    auth.verify_bearer_token(pre_deactivation_tok)
+                except auth.InactiveAccountError:
+                    inactive_tok_rejected = True
+                _assert(
+                    inactive_tok_rejected,
+                    "Pre-deactivation JWT rejected while account is inactive",
+                )
+
+                reactivated = auth.set_user_active(
+                    admin["user_id"],
+                    True,
+                    actor_id=backup_admin["user_id"],
+                    actor_role="ADMIN",
+                )
+                old_tv_still_invalid = False
+                try:
+                    auth.verify_bearer_token(pre_deactivation_tok)
+                except auth.InvalidTokenError:
+                    old_tv_still_invalid = True
+                reauth_principal = auth.authenticate_user("alice_admin", secret_pw)
+                _assert(
+                    reactivated["is_active"] is True
+                    and reactivated["token_version"] == 2
+                    and old_tv_still_invalid
+                    and reauth_principal.token_version == 2,
+                    "Reactivated account preserves bumped token_version and keeps old JWT invalid",
+                )
 
             leaked = any(
-                secret_pw in msg or "$argon2id$" in msg or secret_pw in str(ctx)
+                secret_pw in msg
+                or backup_admin_pw in msg
+                or pre_deactivation_tok in msg
+                or "$argon2id$" in msg
+                or secret_pw in str(ctx)
+                or backup_admin_pw in str(ctx)
+                or pre_deactivation_tok in str(ctx)
                 for msg, ctx in handler.records
             )
-            _assert(not leaked, "Auth logs never contain plaintext passwords or Argon2id hashes")
+            _assert(not leaked, "Auth logs never contain plaintext passwords, hashes, or JWTs")
     finally:
         auth.logger.removeHandler(handler)
 
@@ -690,30 +853,48 @@ def test_jwt_security_revocation_and_role_updates() -> None:
             "verify_bearer_token authorizes using current DB role instead of JWT role",
         )
 
-        # Inactive user rejected on existing valid JWT
-        auth.set_user_active(user["user_id"], False)
+        # Inactive user rejected on existing valid JWT, and deactivation bumps token_version permanently
+        deactivated_user = auth.set_user_active(user["user_id"], False)
+        _assert(
+            deactivated_user["is_active"] is False and deactivated_user["token_version"] == 2,
+            "Deactivating user increments token_version from 1 to 2",
+        )
         inactive_tok_failed = False
         try:
             auth.verify_bearer_token(token_str)
         except auth.InactiveAccountError:
             inactive_tok_failed = True
         _assert(inactive_tok_failed, "Deactivated user rejected immediately on valid JWT")
-        auth.set_user_active(user["user_id"], True)
+        reactivated_user = auth.set_user_active(user["user_id"], True)
+        old_tok_still_revoked = False
+        try:
+            auth.verify_bearer_token(token_str)
+        except auth.InvalidTokenError:
+            old_tok_still_revoked = True
+        _assert(
+            reactivated_user["is_active"] is True
+            and reactivated_user["token_version"] == 2
+            and old_tok_still_revoked,
+            "Reactivation preserves bumped token_version and keeps pre-deactivation JWT invalid",
+        )
 
+        fresh_v2 = auth.create_access_token(
+            {"user_id": user["user_id"], "role": "VIEWER", "token_version": 2}
+        )
         # token_version bump immediately revokes older token
         new_tv = auth.bump_token_version(user["user_id"])
         revoked_old = False
         try:
-            auth.verify_bearer_token(token_str)
+            auth.verify_bearer_token(fresh_v2["access_token"])
         except auth.InvalidTokenError:
             revoked_old = True
-        _assert(new_tv == 2 and revoked_old, "bump_token_version() immediately revokes older JWTs")
+        _assert(new_tv == 3 and revoked_old, "bump_token_version() immediately revokes older JWTs")
 
         fresh_tok = auth.create_access_token(
             {"user_id": user["user_id"], "role": "VIEWER", "token_version": new_tv}
         )
         _assert(
-            auth.verify_bearer_token(fresh_tok["access_token"]).token_version == 2,
+            auth.verify_bearer_token(fresh_tok["access_token"]).token_version == 3,
             "New token with bumped token_version succeeds",
         )
 

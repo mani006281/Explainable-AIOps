@@ -142,11 +142,14 @@ class AiopsLog(AiopsBase):
 
     __table_args__ = (
         Index("ix_aiops_logs_timestamp_utc", "timestamp_utc"),
+        Index("ix_aiops_logs_ingested_at", "ingested_at"),
         Index("ix_aiops_logs_severity", "severity"),
         Index("ix_aiops_logs_service", "service"),
         Index("ix_aiops_logs_path", "path"),
         Index("ix_aiops_logs_ts_severity", "timestamp_utc", "severity"),
+        Index("ix_aiops_logs_request_ts", "request_id", "timestamp_utc"),
         Index("ix_aiops_logs_service_ts", "service", "timestamp_utc"),
+        Index("ix_aiops_logs_service_sev_ts", "service", "severity", "timestamp_utc"),
         Index("ix_aiops_logs_path_ts", "path", "timestamp_utc"),
     )
 
@@ -397,4 +400,28 @@ class AiopsApiKey(AiopsBase):
     __table_args__ = (
         CheckConstraint("role = 'INGESTOR'", name="ck_aiops_api_keys_role"),
         Index("ix_aiops_api_keys_active_prefix", "is_active", "key_prefix"),
+    )
+
+
+class AiopsAdminAuditEvent(AiopsBase):
+    """Persistent audit trail for administrative user and API-key actions."""
+
+    __tablename__ = "aiops_admin_audit_events"
+
+    audit_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    actor_role: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    target_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    details_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+    __table_args__ = (
+        Index("ix_aiops_admin_audit_events_created_at", "created_at"),
+        Index("ix_aiops_admin_audit_events_actor_id", "actor_id"),
+        Index("ix_aiops_admin_audit_events_target_id", "target_id"),
+        Index("ix_aiops_admin_audit_events_action", "action"),
     )

@@ -36,7 +36,36 @@ const INCIDENT_LOG_QUERY_KEYS = [
   'offset',
 ]
 
+const ADMIN_USER_QUERY_KEYS = [
+  'include_inactive',
+  'role',
+  'limit',
+  'offset',
+]
+
+const ADMIN_API_KEY_QUERY_KEYS = [
+  'include_inactive',
+  'limit',
+  'offset',
+]
+
+const ADMIN_AUDIT_QUERY_KEYS = [
+  'limit',
+  'offset',
+  'action',
+  'target_type',
+  'target_id',
+  'actor_id',
+]
+
 const MAX_INCIDENT_DESCRIPTION_LENGTH = 500
+const MAX_ADMIN_LIST_LIMIT = 500
+const MAX_ADMIN_LIST_OFFSET = 10000
+const MIN_ADMIN_PASSWORD_LENGTH = 12
+const MAX_ADMIN_PASSWORD_LENGTH = 128
+const MAX_DISPLAY_NAME_LENGTH = 128
+const MAX_API_KEY_NAME_LENGTH = 64
+const ADMIN_USER_ROLES = Object.freeze(['ADMIN', 'ANALYST', 'VIEWER'])
 const LOGIN_ENDPOINT_PATH = '/aiops/auth/login'
 
 let authTokenProvider = null
@@ -337,7 +366,10 @@ function buildSearchParams(params, allowedKeys) {
       if (Number.isFinite(value)) {
         searchParams.set(key, String(value))
       }
-    } else if (typeof value === 'boolean' && key === 'refresh') {
+    } else if (
+      typeof value === 'boolean' &&
+      (key === 'refresh' || key === 'include_inactive')
+    ) {
       searchParams.set(key, String(value))
     }
   }
@@ -345,15 +377,108 @@ function buildSearchParams(params, allowedKeys) {
   return searchParams
 }
 
-function normalizeIncidentId(incidentId) {
-  const cleanedId = typeof incidentId === 'string'
-    ? incidentId.trim()
-    : String(incidentId ?? '').trim()
+function normalizeRequiredId(value, label) {
+  const cleanedId = typeof value === 'string'
+    ? value.trim()
+    : String(value ?? '').trim()
 
   if (!cleanedId) {
-    throw new Error('incidentId is required')
+    throw new Error(`${label} is required`)
   }
   return cleanedId
+}
+
+function normalizeIncidentId(incidentId) {
+  return normalizeRequiredId(incidentId, 'incidentId')
+}
+
+function normalizeAdminPaginationParams(params = {}) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return {}
+  }
+  const normalized = { ...params }
+  if (normalized.limit !== undefined && normalized.limit !== null) {
+    if (
+      typeof normalized.limit !== 'number' ||
+      !Number.isInteger(normalized.limit) ||
+      normalized.limit < 1 ||
+      normalized.limit > MAX_ADMIN_LIST_LIMIT
+    ) {
+      throw new Error(`limit must be an integer between 1 and ${MAX_ADMIN_LIST_LIMIT}`)
+    }
+  }
+  if (normalized.offset !== undefined && normalized.offset !== null) {
+    if (
+      typeof normalized.offset !== 'number' ||
+      !Number.isInteger(normalized.offset) ||
+      normalized.offset < 0 ||
+      normalized.offset > MAX_ADMIN_LIST_OFFSET
+    ) {
+      throw new Error(`offset must be an integer between 0 and ${MAX_ADMIN_LIST_OFFSET}`)
+    }
+  }
+  if (
+    normalized.include_inactive !== undefined &&
+    normalized.include_inactive !== null &&
+    typeof normalized.include_inactive !== 'boolean'
+  ) {
+    throw new Error('include_inactive must be a boolean')
+  }
+  return normalized
+}
+
+function validateAdminPassword(password, label = 'Password') {
+  if (typeof password !== 'string' || !password || !password.trim()) {
+    throw new Error(`${label} must not be empty.`)
+  }
+  if (password.includes('\0')) {
+    throw new Error(`${label} contains invalid characters.`)
+  }
+  if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
+    throw new Error(
+      `${label} must contain at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`
+    )
+  }
+  if (password.length > MAX_ADMIN_PASSWORD_LENGTH) {
+    throw new Error(
+      `${label} must not exceed ${MAX_ADMIN_PASSWORD_LENGTH} characters.`
+    )
+  }
+  return password
+}
+
+function validateDisplayName(displayName) {
+  if (typeof displayName !== 'string' || !displayName.trim()) {
+    throw new Error('Display name must not be empty.')
+  }
+  const cleaned = displayName.trim()
+  if (cleaned.length > MAX_DISPLAY_NAME_LENGTH) {
+    throw new Error(`Display name must not exceed ${MAX_DISPLAY_NAME_LENGTH} characters.`)
+  }
+  return cleaned
+}
+
+function validateAdminUserRole(role) {
+  if (typeof role !== 'string' || !role.trim()) {
+    throw new Error('Role is required.')
+  }
+  const cleaned = role.trim().toUpperCase()
+  if (!ADMIN_USER_ROLES.includes(cleaned)) {
+    throw new Error('Role must be ADMIN, ANALYST, or VIEWER.')
+  }
+  return cleaned
+}
+
+async function sendJsonRequest(url, method, bodyObj, options = {}) {
+  const extraFetchOptions = { method }
+  if (bodyObj !== undefined) {
+    extraFetchOptions.headers = {
+      'Content-Type': 'application/json',
+    }
+    extraFetchOptions.body = JSON.stringify(bodyObj)
+  }
+  const res = await fetchWithTimeout(url, buildRequestOptions(options, extraFetchOptions))
+  return readJsonOrThrow(res)
 }
 
 function buildRequestOptions(options = {}, extraFetchOptions = {}) {
@@ -548,6 +673,222 @@ export async function fetchIncidentLogs(incidentId, params = {}, options = {}) {
   const query = searchParams.toString()
   const basePath = `${BASE_URL}/aiops/incidents/${encodedId}/logs`
   const url = query ? `${basePath}?${query}` : basePath
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function changeOwnPassword(payload = {}, options = {}) {
+  const rawCurrent =
+    payload && typeof payload === 'object' ? payload.current_password : undefined
+  const rawNew =
+    payload && typeof payload === 'object' ? payload.new_password : undefined
+
+  if (typeof rawCurrent !== 'string' || !rawCurrent) {
+    throw new Error('Current password is required.')
+  }
+  const newPassword = validateAdminPassword(rawNew, 'New password')
+
+  return sendJsonRequest(
+    `${BASE_URL}/aiops/auth/password`,
+    'POST',
+    {
+      current_password: rawCurrent,
+      new_password: newPassword,
+    },
+    options
+  )
+}
+
+export async function fetchAdminUsers(params = {}, options = {}) {
+  const normalized = normalizeAdminPaginationParams(params)
+  const searchParams = buildSearchParams(normalized, ADMIN_USER_QUERY_KEYS)
+  const query = searchParams.toString()
+  const url = query ? `${BASE_URL}/aiops/admin/users?${query}` : `${BASE_URL}/aiops/admin/users`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function fetchAdminUserDetail(userId, options = {}) {
+  const cleanedId = normalizeRequiredId(userId, 'userId')
+  const url = `${BASE_URL}/aiops/admin/users/${encodeURIComponent(cleanedId)}`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function createAdminUser(payload = {}, options = {}) {
+  const body = payload && typeof payload === 'object' ? payload : {}
+  const username = typeof body.username === 'string' ? body.username.trim() : ''
+  if (!username) {
+    throw new Error('Username is required.')
+  }
+  const displayName = validateDisplayName(body.display_name)
+  const password = validateAdminPassword(body.password, 'Password')
+  const role = validateAdminUserRole(body.role)
+
+  let isActive = true
+  if (body.is_active !== undefined) {
+    if (typeof body.is_active !== 'boolean') {
+      throw new Error('is_active must be a boolean.')
+    }
+    isActive = body.is_active
+  }
+
+  return sendJsonRequest(
+    `${BASE_URL}/aiops/admin/users`,
+    'POST',
+    {
+      username,
+      display_name: displayName,
+      password,
+      role,
+      is_active: isActive,
+    },
+    options
+  )
+}
+
+export async function updateAdminUserProfile(userId, payload = {}, options = {}) {
+  const cleanedId = normalizeRequiredId(userId, 'userId')
+  const body = payload && typeof payload === 'object' ? payload : {}
+  const displayName = validateDisplayName(body.display_name)
+
+  return sendJsonRequest(
+    `${BASE_URL}/aiops/admin/users/${encodeURIComponent(cleanedId)}`,
+    'PATCH',
+    { display_name: displayName },
+    options
+  )
+}
+
+export async function updateAdminUserRole(userId, roleOrPayload, options = {}) {
+  const cleanedId = normalizeRequiredId(userId, 'userId')
+  const rawRole =
+    roleOrPayload && typeof roleOrPayload === 'object' && !Array.isArray(roleOrPayload)
+      ? roleOrPayload.role
+      : roleOrPayload
+  const role = validateAdminUserRole(rawRole)
+
+  return sendJsonRequest(
+    `${BASE_URL}/aiops/admin/users/${encodeURIComponent(cleanedId)}/role`,
+    'PATCH',
+    { role },
+    options
+  )
+}
+
+export async function updateAdminUserStatus(userId, statusOrPayload, options = {}) {
+  const cleanedId = normalizeRequiredId(userId, 'userId')
+  const rawActive =
+    statusOrPayload && typeof statusOrPayload === 'object' && !Array.isArray(statusOrPayload)
+      ? statusOrPayload.is_active
+      : statusOrPayload
+
+  if (typeof rawActive !== 'boolean') {
+    throw new Error('is_active must be a boolean.')
+  }
+
+  return sendJsonRequest(
+    `${BASE_URL}/aiops/admin/users/${encodeURIComponent(cleanedId)}/status`,
+    'PATCH',
+    { is_active: rawActive },
+    options
+  )
+}
+
+export async function resetAdminUserPassword(userId, passwordOrPayload, options = {}) {
+  const cleanedId = normalizeRequiredId(userId, 'userId')
+  const rawNewPassword =
+    passwordOrPayload && typeof passwordOrPayload === 'object' && !Array.isArray(passwordOrPayload)
+      ? passwordOrPayload.new_password
+      : passwordOrPayload
+  const newPassword = validateAdminPassword(rawNewPassword, 'New password')
+
+  return sendJsonRequest(
+    `${BASE_URL}/aiops/admin/users/${encodeURIComponent(cleanedId)}/password-reset`,
+    'POST',
+    { new_password: newPassword },
+    options
+  )
+}
+
+export async function fetchAdminApiKeys(params = {}, options = {}) {
+  const normalized = normalizeAdminPaginationParams(params)
+  const searchParams = buildSearchParams(normalized, ADMIN_API_KEY_QUERY_KEYS)
+  const query = searchParams.toString()
+  const url = query
+    ? `${BASE_URL}/aiops/admin/api-keys?${query}`
+    : `${BASE_URL}/aiops/admin/api-keys`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function createAdminApiKey(payload = {}, options = {}) {
+  const body = payload && typeof payload === 'object' ? payload : {}
+  const name = typeof body.name === 'string' ? body.name.trim() : ''
+  if (!name) {
+    throw new Error('API key name must not be empty.')
+  }
+  if (name.length > MAX_API_KEY_NAME_LENGTH) {
+    throw new Error(`API key name must not exceed ${MAX_API_KEY_NAME_LENGTH} characters.`)
+  }
+
+  let expiresAt = null
+  if (body.expires_at !== undefined && body.expires_at !== null && body.expires_at !== '') {
+    let parsedDate = null
+    if (body.expires_at instanceof Date) {
+      parsedDate = body.expires_at
+    } else if (typeof body.expires_at === 'string') {
+      const trimmedDate = body.expires_at.trim()
+      if (trimmedDate) {
+        parsedDate = new Date(trimmedDate)
+      }
+    } else {
+      throw new Error('expires_at must be a valid ISO timestamp or null.')
+    }
+
+    if (parsedDate) {
+      if (Number.isNaN(parsedDate.getTime())) {
+        throw new Error('expires_at must be a valid date and time.')
+      }
+      if (parsedDate.getTime() <= Date.now()) {
+        throw new Error('API key expiration timestamp must be in the future.')
+      }
+      expiresAt = parsedDate.toISOString()
+    }
+  }
+
+  return sendJsonRequest(
+    `${BASE_URL}/aiops/admin/api-keys`,
+    'POST',
+    {
+      name,
+      expires_at: expiresAt,
+    },
+    options
+  )
+}
+
+export async function revokeAdminApiKey(keyId, options = {}) {
+  const cleanedId = normalizeRequiredId(keyId, 'keyId')
+  return sendJsonRequest(
+    `${BASE_URL}/aiops/admin/api-keys/${encodeURIComponent(cleanedId)}/revoke`,
+    'POST',
+    undefined,
+    options
+  )
+}
+
+export async function fetchAdminAuditEvents(params = {}, options = {}) {
+  const normalized = normalizeAdminPaginationParams(params)
+  const searchParams = buildSearchParams(normalized, ADMIN_AUDIT_QUERY_KEYS)
+  const query = searchParams.toString()
+  const url = query
+    ? `${BASE_URL}/aiops/admin/audit-events?${query}`
+    : `${BASE_URL}/aiops/admin/audit-events`
 
   const res = await fetchWithTimeout(url, buildRequestOptions(options))
   return readJsonOrThrow(res)

@@ -75,3 +75,12 @@ ecommerce-demo/data/traffic_*.json
 ecommerce-demo/data/sequence_*.csv
 ecommerce-demo/data/sequence_*.npz
 ecommerce-demo/data/sequence_*.json
+
+# Local SQLite databases and backup dumps
+
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.dump

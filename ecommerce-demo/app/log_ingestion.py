@@ -24,13 +24,14 @@ Responsibilities:
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 import threading
 import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Optional, Sequence, Union
 
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Engine
@@ -58,9 +59,19 @@ MAX_SEARCH_QUERY_LENGTH: int = 256
 MAX_BATCH_INGEST_SIZE: int = 100
 MAX_MESSAGE_LENGTH: int = 4096
 MAX_CORRELATION_WINDOW_SECONDS: int = 3600
+DEFAULT_SUMMARY_SERVICES_LIMIT: int = 20
+MAX_SUMMARY_SERVICES_LIMIT: int = 50
 
 _INCIDENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 _QUERY_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_HTTP_METHOD_FILTER_PATTERN = re.compile(r"^[A-Z][A-Z0-9_-]{0,15}$")
+
+_STATUS_CLASS_RANGES: dict[str, tuple[int, int]] = {
+    "2xx": (200, 299),
+    "3xx": (300, 399),
+    "4xx": (400, 499),
+    "5xx": (500, 599),
+}
 
 CORRELATION_DISCLAIMER: str = (
     "Correlated logs represent request-ID, endpoint, or temporal associations "
@@ -1184,10 +1195,18 @@ def _escape_like_pattern(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _reject_nul_bytes(value: str, field_name: str) -> str:
+    """Reject embedded NUL bytes before passing text parameters to PostgreSQL."""
+    if "\x00" in value:
+        raise ValueError(f"{field_name} must not contain NUL bytes.")
+    return value
+
+
 def _validate_search_keyword(q: Optional[str]) -> Optional[str]:
     if q is None:
         return None
-    cleaned = str(q).strip()
+    raw = _reject_nul_bytes(str(q), "q")
+    cleaned = raw.strip()
     if not cleaned:
         return None
     if len(cleaned) > MAX_SEARCH_QUERY_LENGTH:
@@ -1198,10 +1217,11 @@ def _validate_search_keyword(q: Optional[str]) -> Optional[str]:
 
 
 def validate_log_severity_filter(severity: Optional[str]) -> Optional[str]:
-    """Strictly validate severity query filter against VALID_LOG_SEVERITIES."""
+    """Strictly validate a single severity query filter against VALID_LOG_SEVERITIES."""
     if severity is None:
         return None
-    cleaned = str(severity).strip().upper()
+    raw = _reject_nul_bytes(str(severity), "severity")
+    cleaned = raw.strip().upper()
     if not cleaned:
         return None
     if cleaned not in VALID_LOG_SEVERITIES:
@@ -1211,33 +1231,136 @@ def validate_log_severity_filter(severity: Optional[str]) -> Optional[str]:
     return cleaned
 
 
-def _validate_service_filter(service: Optional[str]) -> Optional[str]:
-    if service is None:
+def validate_log_severities_filter(
+    severities: Optional[Union[str, Sequence[str]]],
+) -> Optional[list[str]]:
+    """
+    Validate multi-severity query values (repeatable query params and/or comma-separated).
+
+    Returns a canonical ordered deduplicated list of severities, or None if unset/empty.
+    """
+    if severities is None:
         return None
-    cleaned = str(service).strip()
+
+    raw_items: Sequence[str] = [severities] if isinstance(severities, str) else severities
+    tokens: list[str] = []
+    for item in raw_items:
+        if item is None:
+            continue
+        raw_item = _reject_nul_bytes(str(item), "severities")
+        stripped_item = raw_item.strip()
+        if not stripped_item:
+            continue
+        for part in stripped_item.split(","):
+            cleaned_part = part.strip().upper()
+            if not cleaned_part:
+                raise ValueError(
+                    f"Empty value in severities filter. Allowed values: {', '.join(VALID_LOG_SEVERITIES)}."
+                )
+            if cleaned_part not in VALID_LOG_SEVERITIES:
+                raise ValueError(
+                    f"Invalid severity '{cleaned_part}'. Allowed values: {', '.join(VALID_LOG_SEVERITIES)}."
+                )
+            tokens.append(cleaned_part)
+
+    if not tokens:
+        return None
+    selected = set(tokens)
+    return [sev for sev in VALID_LOG_SEVERITIES if sev in selected]
+
+
+def _validate_bounded_text_filter(
+    value: Optional[str],
+    *,
+    field_name: str,
+    max_length: int,
+    strip_query: bool = False,
+) -> Optional[str]:
+    if value is None:
+        return None
+    raw = _reject_nul_bytes(str(value), field_name)
+    if strip_query:
+        raw = raw.split("?")[0]
+    cleaned = raw.strip()
     if not cleaned:
         return None
-    if len(cleaned) > 64:
-        raise ValueError("service filter must not exceed 64 characters.")
+    if len(cleaned) > max_length:
+        raise ValueError(f"{field_name} filter must not exceed {max_length} characters.")
     return cleaned
+
+
+def _validate_service_filter(service: Optional[str]) -> Optional[str]:
+    return _validate_bounded_text_filter(service, field_name="service", max_length=64)
 
 
 def _validate_endpoint_filter(endpoint: Optional[str]) -> Optional[str]:
-    if endpoint is None:
+    return _validate_bounded_text_filter(
+        endpoint,
+        field_name="endpoint",
+        max_length=255,
+        strip_query=True,
+    )
+
+
+def _validate_error_type_filter(error_type: Optional[str]) -> Optional[str]:
+    return _validate_bounded_text_filter(error_type, field_name="error_type", max_length=128)
+
+
+def _validate_source_filter(source: Optional[str]) -> Optional[str]:
+    return _validate_bounded_text_filter(source, field_name="source", max_length=32)
+
+
+def _validate_method_filter(method: Optional[str]) -> Optional[str]:
+    cleaned = _validate_bounded_text_filter(method, field_name="method", max_length=16)
+    if cleaned is None:
         return None
-    cleaned = str(endpoint).split("?")[0].strip()
+    upper = cleaned.upper()
+    if not _HTTP_METHOD_FILTER_PATTERN.match(upper):
+        raise ValueError("Invalid HTTP method filter format.")
+    return upper
+
+
+def _validate_status_code_filter(status_code: Optional[int]) -> Optional[int]:
+    if status_code is None:
+        return None
+    if isinstance(status_code, bool) or not isinstance(status_code, int):
+        raise ValueError("status_code must be an integer between 100 and 599.")
+    if not (100 <= status_code <= 599):
+        raise ValueError("status_code must be between 100 and 599.")
+    return status_code
+
+
+def _validate_status_class_filter(status_class: Optional[str]) -> Optional[str]:
+    if status_class is None:
+        return None
+    raw = _reject_nul_bytes(str(status_class), "status_class")
+    cleaned = raw.strip().lower()
     if not cleaned:
         return None
-    if len(cleaned) > 255:
-        raise ValueError("endpoint filter must not exceed 255 characters.")
+    if cleaned not in _STATUS_CLASS_RANGES:
+        raise ValueError(
+            f"Invalid status_class '{cleaned}'. Allowed values: {', '.join(_STATUS_CLASS_RANGES.keys())}."
+        )
     return cleaned
+
+
+def _validate_min_response_time_ms(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("min_response_time_ms must be a non-negative finite number.")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError("min_response_time_ms must be a non-negative finite number.")
+    return num
 
 
 def validate_request_id_filter(request_id: Optional[str]) -> Optional[str]:
     """Validate optional request_id query filter."""
     if request_id is None:
         return None
-    cleaned = str(request_id).strip()
+    raw = _reject_nul_bytes(str(request_id), "request_id")
+    cleaned = raw.strip()
     if not cleaned:
         return None
     if not _QUERY_REQUEST_ID_PATTERN.match(cleaned):
@@ -1258,7 +1381,8 @@ def parse_iso_utc_timestamp(
     """
     if raw_ts is None:
         return None
-    text = str(raw_ts).strip()
+    raw = _reject_nul_bytes(str(raw_ts), param_name)
+    text = raw.strip()
     if not text:
         return None
     if len(text) > 64:
@@ -1280,12 +1404,14 @@ def validate_sort_params(
     sort_order: Optional[str] = "desc",
 ) -> tuple[str, str]:
     """Validate sort_by and sort_order against explicit allowlists."""
-    cleaned_field = str(sort_by or "timestamp_utc").strip()
+    raw_field = _reject_nul_bytes(str(sort_by or "timestamp_utc"), "sort_by")
+    cleaned_field = raw_field.strip()
     if cleaned_field not in VALID_SORT_FIELDS:
         raise ValueError(
             f"Invalid sort_by '{cleaned_field}'. Allowed values: {', '.join(VALID_SORT_FIELDS)}."
         )
-    cleaned_order = str(sort_order or "desc").strip().lower()
+    raw_order = _reject_nul_bytes(str(sort_order or "desc"), "sort_order")
+    cleaned_order = raw_order.strip().lower()
     if cleaned_order not in VALID_SORT_ORDERS:
         raise ValueError(
             f"Invalid sort_order '{cleaned_order}'. Allowed values: {', '.join(VALID_SORT_ORDERS)}."
@@ -1312,7 +1438,8 @@ def validate_correlation_type_filter(correlation_type: Optional[str]) -> Optiona
     """Validate optional correlation_type filter."""
     if correlation_type is None:
         return None
-    cleaned = str(correlation_type).strip()
+    raw = _reject_nul_bytes(str(correlation_type), "correlation_type")
+    cleaned = raw.strip()
     if not cleaned:
         return None
     if cleaned not in VALID_CORRELATION_TYPES:
@@ -1336,15 +1463,174 @@ def _parse_fallback_dt(value: Any) -> datetime:
     return parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc)
 
 
+def _normalize_log_query_filters(
+    *,
+    q: Optional[str] = None,
+    severity: Optional[str] = None,
+    severities: Optional[Union[str, Sequence[str]]] = None,
+    service: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    request_id: Optional[str] = None,
+    status_code: Optional[int] = None,
+    status_class: Optional[str] = None,
+    error_type: Optional[str] = None,
+    source: Optional[str] = None,
+    method: Optional[str] = None,
+    min_response_time_ms: Optional[float] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate and normalize all structured log query/summary filters together."""
+    norm_q = _validate_search_keyword(q)
+    norm_severity = validate_log_severity_filter(severity)
+    norm_severities = validate_log_severities_filter(severities)
+    norm_service = _validate_service_filter(service)
+    norm_endpoint = _validate_endpoint_filter(endpoint)
+    norm_request_id = validate_request_id_filter(request_id)
+    norm_status_code = _validate_status_code_filter(status_code)
+    norm_status_class = _validate_status_class_filter(status_class)
+    norm_error_type = _validate_error_type_filter(error_type)
+    norm_source = _validate_source_filter(source)
+    norm_method = _validate_method_filter(method)
+    norm_min_rt = _validate_min_response_time_ms(min_response_time_ms)
+    start_dt = parse_iso_utc_timestamp(start_time, param_name="start_time")
+    end_dt = parse_iso_utc_timestamp(end_time, param_name="end_time")
+
+    if start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise ValueError("start_time must be earlier than or equal to end_time.")
+
+    selected_sev_set: set[str] = set()
+    if norm_severity is not None:
+        selected_sev_set.add(norm_severity)
+    if norm_severities is not None:
+        selected_sev_set.update(norm_severities)
+    effective_severities: Optional[list[str]] = (
+        [sev for sev in VALID_LOG_SEVERITIES if sev in selected_sev_set]
+        if selected_sev_set
+        else None
+    )
+
+    normalized = {
+        "q": norm_q,
+        "q_lower": norm_q.lower() if norm_q is not None else None,
+        "severity": norm_severity,
+        "severities": effective_severities,
+        "severities_set": selected_sev_set if selected_sev_set else None,
+        "service": norm_service,
+        "endpoint": norm_endpoint,
+        "request_id": norm_request_id,
+        "status_code": norm_status_code,
+        "status_class": norm_status_class,
+        "status_range": _STATUS_CLASS_RANGES[norm_status_class] if norm_status_class else None,
+        "error_type": norm_error_type,
+        "source": norm_source,
+        "method": norm_method,
+        "min_response_time_ms": norm_min_rt,
+        "start_dt": start_dt,
+        "end_dt": end_dt,
+    }
+    applied_filters = {
+        "q": norm_q,
+        "severity": norm_severity,
+        "severities": norm_severities,
+        "service": norm_service,
+        "endpoint": norm_endpoint,
+        "request_id": norm_request_id,
+        "status_code": norm_status_code,
+        "status_class": norm_status_class,
+        "error_type": norm_error_type,
+        "source": norm_source,
+        "method": norm_method,
+        "min_response_time_ms": norm_min_rt,
+        "start_time": start_dt.isoformat() if start_dt is not None else None,
+        "end_time": end_dt.isoformat() if end_dt is not None else None,
+    }
+    return normalized, applied_filters
+
+
+def _build_sql_log_conditions(filters: dict[str, Any]) -> list[Any]:
+    """Build parameterized SQLAlchemy filter predicates from normalized filters."""
+    conditions: list[Any] = []
+    effective_sevs = filters["severities"]
+    if effective_sevs is not None:
+        if len(effective_sevs) == 1:
+            conditions.append(AiopsLog.severity == effective_sevs[0])
+        else:
+            conditions.append(AiopsLog.severity.in_(effective_sevs))
+    if filters["service"] is not None:
+        conditions.append(AiopsLog.service == filters["service"])
+    if filters["endpoint"] is not None:
+        conditions.append(AiopsLog.path == filters["endpoint"])
+    if filters["request_id"] is not None:
+        conditions.append(AiopsLog.request_id == filters["request_id"])
+    if filters["status_code"] is not None:
+        conditions.append(AiopsLog.status_code == filters["status_code"])
+    if filters["status_range"] is not None:
+        low_code, high_code = filters["status_range"]
+        conditions.append(AiopsLog.status_code >= low_code)
+        conditions.append(AiopsLog.status_code <= high_code)
+    if filters["error_type"] is not None:
+        conditions.append(AiopsLog.error_type == filters["error_type"])
+    if filters["source"] is not None:
+        conditions.append(AiopsLog.source == filters["source"])
+    if filters["method"] is not None:
+        conditions.append(AiopsLog.method == filters["method"])
+    if filters["min_response_time_ms"] is not None:
+        conditions.append(AiopsLog.response_time_ms >= filters["min_response_time_ms"])
+    if filters["start_dt"] is not None:
+        conditions.append(AiopsLog.timestamp_utc >= filters["start_dt"])
+    if filters["end_dt"] is not None:
+        conditions.append(AiopsLog.timestamp_utc <= filters["end_dt"])
+    if filters["q"] is not None:
+        escaped = _escape_like_pattern(filters["q"])
+        conditions.append(AiopsLog.message.ilike(f"%{escaped}%", escape="\\"))
+    return conditions
+
+
+def _matches_fallback_log(rec: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Evaluate normalized filter predicates against an in-memory fallback record."""
+    sev_set = filters["severities_set"]
+    if sev_set is not None and rec.get("severity") not in sev_set:
+        return False
+    if filters["service"] is not None and rec.get("service") != filters["service"]:
+        return False
+    if filters["endpoint"] is not None and rec.get("path") != filters["endpoint"]:
+        return False
+    if filters["request_id"] is not None and rec.get("request_id") != filters["request_id"]:
+        return False
+    if filters["status_code"] is not None and rec.get("status_code") != filters["status_code"]:
+        return False
+    if filters["status_range"] is not None:
+        low_code, high_code = filters["status_range"]
+        sc = rec.get("status_code")
+        if isinstance(sc, bool) or not isinstance(sc, int) or not (low_code <= sc <= high_code):
+            return False
+    if filters["error_type"] is not None and rec.get("error_type") != filters["error_type"]:
+        return False
+    if filters["source"] is not None and rec.get("source") != filters["source"]:
+        return False
+    if filters["method"] is not None:
+        rec_method = str(rec.get("method") or "").strip().upper()
+        if rec_method != filters["method"]:
+            return False
+    if filters["min_response_time_ms"] is not None:
+        rt = rec.get("response_time_ms")
+        if isinstance(rt, bool) or not isinstance(rt, (int, float)) or float(rt) < filters["min_response_time_ms"]:
+            return False
+    if filters["q_lower"] is not None and filters["q_lower"] not in (rec.get("message") or "").lower():
+        return False
+    if filters["start_dt"] is not None or filters["end_dt"] is not None:
+        rec_ts = _parse_fallback_dt(rec.get("timestamp_utc"))
+        if filters["start_dt"] is not None and rec_ts < filters["start_dt"]:
+            return False
+        if filters["end_dt"] is not None and rec_ts > filters["end_dt"]:
+            return False
+    return True
+
+
 def _query_fallback_logs(
     *,
-    q: Optional[str],
-    severity: Optional[str],
-    service: Optional[str],
-    endpoint: Optional[str],
-    request_id: Optional[str],
-    start_dt: Optional[datetime],
-    end_dt: Optional[datetime],
+    filters: dict[str, Any],
     sort_by: str,
     sort_order: str,
     limit: int,
@@ -1354,27 +1640,11 @@ def _query_fallback_logs(
     with _fallback_lock:
         snapshot = list(enumerate(_log_fallback))
 
-    q_lower = q.lower() if q is not None else None
-    matched: list[tuple[int, dict]] = []
-
-    for seq_idx, rec in snapshot:
-        if severity is not None and rec.get("severity") != severity:
-            continue
-        if service is not None and rec.get("service") != service:
-            continue
-        if endpoint is not None and rec.get("path") != endpoint:
-            continue
-        if request_id is not None and rec.get("request_id") != request_id:
-            continue
-        if q_lower is not None and q_lower not in (rec.get("message") or "").lower():
-            continue
-        if start_dt is not None or end_dt is not None:
-            rec_ts = _parse_fallback_dt(rec.get("timestamp_utc"))
-            if start_dt is not None and rec_ts < start_dt:
-                continue
-            if end_dt is not None and rec_ts > end_dt:
-                continue
-        matched.append((seq_idx, rec))
+    matched: list[tuple[int, dict]] = [
+        (seq_idx, rec)
+        for seq_idx, rec in snapshot
+        if _matches_fallback_log(rec, filters)
+    ]
 
     reverse_sort = sort_order == "desc"
 
@@ -1410,9 +1680,16 @@ def query_logs(
     *,
     q: Optional[str] = None,
     severity: Optional[str] = None,
+    severities: Optional[Union[str, Sequence[str]]] = None,
     service: Optional[str] = None,
     endpoint: Optional[str] = None,
     request_id: Optional[str] = None,
+    status_code: Optional[int] = None,
+    status_class: Optional[str] = None,
+    error_type: Optional[str] = None,
+    source: Optional[str] = None,
+    method: Optional[str] = None,
+    min_response_time_ms: Optional[float] = None,
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     sort_by: str = "timestamp_utc",
@@ -1424,48 +1701,29 @@ def query_logs(
     Search, filter, sort, and paginate structured logs from `aiops_logs`
     using parameterized SQLAlchemy queries, with parity in `memory_fallback`.
     """
-    norm_q = _validate_search_keyword(q)
-    norm_severity = validate_log_severity_filter(severity)
-    norm_service = _validate_service_filter(service)
-    norm_endpoint = _validate_endpoint_filter(endpoint)
-    norm_request_id = validate_request_id_filter(request_id)
-    start_dt = parse_iso_utc_timestamp(start_time, param_name="start_time")
-    end_dt = parse_iso_utc_timestamp(end_time, param_name="end_time")
-
-    if start_dt is not None and end_dt is not None and start_dt > end_dt:
-        raise ValueError("start_time must be earlier than or equal to end_time.")
+    filters, applied_filters = _normalize_log_query_filters(
+        q=q,
+        severity=severity,
+        severities=severities,
+        service=service,
+        endpoint=endpoint,
+        request_id=request_id,
+        status_code=status_code,
+        status_class=status_class,
+        error_type=error_type,
+        source=source,
+        method=method,
+        min_response_time_ms=min_response_time_ms,
+        start_time=start_time,
+        end_time=end_time,
+    )
 
     norm_sort_by, norm_sort_order = validate_sort_params(sort_by, sort_order)
     safe_limit, safe_offset = validate_pagination_params(limit, offset)
 
-    applied_filters = {
-        "q": norm_q,
-        "severity": norm_severity,
-        "service": norm_service,
-        "endpoint": norm_endpoint,
-        "request_id": norm_request_id,
-        "start_time": start_dt.isoformat() if start_dt is not None else None,
-        "end_time": end_dt.isoformat() if end_dt is not None else None,
-    }
-
     if _ensure_tables_ready():
         try:
-            conditions = []
-            if norm_severity is not None:
-                conditions.append(AiopsLog.severity == norm_severity)
-            if norm_service is not None:
-                conditions.append(AiopsLog.service == norm_service)
-            if norm_endpoint is not None:
-                conditions.append(AiopsLog.path == norm_endpoint)
-            if norm_request_id is not None:
-                conditions.append(AiopsLog.request_id == norm_request_id)
-            if start_dt is not None:
-                conditions.append(AiopsLog.timestamp_utc >= start_dt)
-            if end_dt is not None:
-                conditions.append(AiopsLog.timestamp_utc <= end_dt)
-            if norm_q is not None:
-                escaped = _escape_like_pattern(norm_q)
-                conditions.append(AiopsLog.message.ilike(f"%{escaped}%", escape="\\"))
+            conditions = _build_sql_log_conditions(filters)
 
             severity_rank_expr = case(
                 _LOG_SEVERITY_RANK,
@@ -1538,13 +1796,7 @@ def query_logs(
             )
 
     fb_logs, fb_total = _query_fallback_logs(
-        q=norm_q,
-        severity=norm_severity,
-        service=norm_service,
-        endpoint=norm_endpoint,
-        request_id=norm_request_id,
-        start_dt=start_dt,
-        end_dt=end_dt,
+        filters=filters,
         sort_by=norm_sort_by,
         sort_order=norm_sort_order,
         limit=safe_limit,
@@ -1563,6 +1815,215 @@ def query_logs(
         "filters": applied_filters,
         "storage_mode": "memory_fallback",
         "logs": fb_logs,
+    }
+
+
+def _summarize_fallback_logs(
+    *,
+    filters: dict[str, Any],
+    service_limit: int,
+) -> dict[str, Any]:
+    """Compute log summary statistics over `_log_fallback` with SQL parity."""
+    with _fallback_lock:
+        snapshot = list(_log_fallback)
+
+    matched = [rec for rec in snapshot if _matches_fallback_log(rec, filters)]
+    severity_counts = {sev: 0 for sev in VALID_LOG_SEVERITIES}
+    http_4xx_count = 0
+    http_5xx_count = 0
+    service_buckets: dict[str, dict[str, int]] = {}
+
+    for rec in matched:
+        sev = str(rec.get("severity") or "")
+        if sev in severity_counts:
+            severity_counts[sev] += 1
+
+        sc = rec.get("status_code")
+        if not isinstance(sc, bool) and isinstance(sc, int):
+            if 400 <= sc <= 499:
+                http_4xx_count += 1
+            elif 500 <= sc <= 599:
+                http_5xx_count += 1
+
+        svc_name = str(rec.get("service") or "")
+        if svc_name:
+            bucket = service_buckets.get(svc_name)
+            if bucket is None:
+                bucket = {"count": 0, "error_count": 0}
+                service_buckets[svc_name] = bucket
+            bucket["count"] += 1
+            if sev in ("ERROR", "CRITICAL"):
+                bucket["error_count"] += 1
+
+    ordered_services = sorted(
+        (
+            {
+                "service": svc_name,
+                "count": stats["count"],
+                "error_count": stats["error_count"],
+            }
+            for svc_name, stats in service_buckets.items()
+        ),
+        key=lambda item: (-item["count"], item["service"]),
+    )
+
+    return {
+        "total_logs": len(matched),
+        "severity_counts": severity_counts,
+        "http_4xx_count": http_4xx_count,
+        "http_5xx_count": http_5xx_count,
+        "distinct_services": len(ordered_services),
+        "service_limit": service_limit,
+        "services": ordered_services[:service_limit],
+    }
+
+
+def get_log_summary(
+    *,
+    service: Optional[str] = None,
+    severity: Optional[str] = None,
+    severities: Optional[Union[str, Sequence[str]]] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    service_limit: int = DEFAULT_SUMMARY_SERVICES_LIMIT,
+) -> dict[str, Any]:
+    """
+    Aggregate bounded log monitoring statistics from `aiops_logs` using
+    database-side GROUP BY / COUNT queries, with parity in `memory_fallback`.
+    """
+    if isinstance(service_limit, bool) or not isinstance(service_limit, int):
+        raise ValueError("service_limit must be an integer.")
+    if not (1 <= service_limit <= MAX_SUMMARY_SERVICES_LIMIT):
+        raise ValueError(
+            f"service_limit must be between 1 and {MAX_SUMMARY_SERVICES_LIMIT}."
+        )
+
+    filters, applied_filters = _normalize_log_query_filters(
+        severity=severity,
+        severities=severities,
+        service=service,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    summary_filters = {
+        "severity": applied_filters["severity"],
+        "severities": applied_filters["severities"],
+        "service": applied_filters["service"],
+        "start_time": applied_filters["start_time"],
+        "end_time": applied_filters["end_time"],
+    }
+
+    if _ensure_tables_ready():
+        try:
+            conditions = _build_sql_log_conditions(filters)
+            with _SessionLocal() as session:
+                agg_stmt = select(
+                    func.count().label("total_logs"),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    (AiopsLog.status_code >= 400)
+                                    & (AiopsLog.status_code < 500),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ).label("http_4xx_count"),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    (AiopsLog.status_code >= 500)
+                                    & (AiopsLog.status_code < 600),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ).label("http_5xx_count"),
+                    func.count(func.distinct(AiopsLog.service)).label("distinct_services"),
+                ).select_from(AiopsLog)
+                if conditions:
+                    agg_stmt = agg_stmt.where(*conditions)
+                agg_row = session.execute(agg_stmt).one()
+
+                sev_stmt = select(
+                    AiopsLog.severity,
+                    func.count().label("cnt"),
+                ).select_from(AiopsLog)
+                if conditions:
+                    sev_stmt = sev_stmt.where(*conditions)
+                sev_stmt = sev_stmt.group_by(AiopsLog.severity)
+
+                severity_counts = {sev: 0 for sev in VALID_LOG_SEVERITIES}
+                for sev_name, sev_cnt in session.execute(sev_stmt).all():
+                    if sev_name in severity_counts:
+                        severity_counts[sev_name] = int(sev_cnt)
+
+                svc_count_expr = func.count().label("log_count")
+                svc_err_expr = func.coalesce(
+                    func.sum(
+                        case(
+                            (AiopsLog.severity.in_(("ERROR", "CRITICAL")), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("error_count")
+                svc_stmt = select(
+                    AiopsLog.service,
+                    svc_count_expr,
+                    svc_err_expr,
+                ).select_from(AiopsLog)
+                if conditions:
+                    svc_stmt = svc_stmt.where(*conditions)
+                svc_stmt = (
+                    svc_stmt.group_by(AiopsLog.service)
+                    .order_by(svc_count_expr.desc(), AiopsLog.service.asc())
+                    .limit(service_limit)
+                )
+                services = [
+                    {
+                        "service": str(svc_name),
+                        "count": int(log_cnt),
+                        "error_count": int(err_cnt),
+                    }
+                    for svc_name, log_cnt, err_cnt in session.execute(svc_stmt).all()
+                    if svc_name
+                ]
+
+                return {
+                    "total_logs": int(agg_row.total_logs or 0),
+                    "severity_counts": severity_counts,
+                    "http_4xx_count": int(agg_row.http_4xx_count or 0),
+                    "http_5xx_count": int(agg_row.http_5xx_count or 0),
+                    "distinct_services": int(agg_row.distinct_services or 0),
+                    "service_limit": service_limit,
+                    "services": services,
+                    "filters": summary_filters,
+                    "storage_mode": _get_storage_backend_name(),
+                }
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Failed to aggregate log summary in database; using in-memory fallback",
+                extra={
+                    "event": "log_summary_db_error",
+                    "context": {"error_type": type(exc).__name__},
+                },
+            )
+
+    fb_summary = _summarize_fallback_logs(
+        filters=filters,
+        service_limit=service_limit,
+    )
+    return {
+        **fb_summary,
+        "filters": summary_filters,
+        "storage_mode": "memory_fallback",
     }
 
 

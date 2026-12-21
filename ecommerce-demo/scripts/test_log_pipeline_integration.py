@@ -862,6 +862,11 @@ def test_06_100_log_batch_multi_pass_draining() -> None:
 
         async def _run():
             async with fastapi_app.router.lifespan_context(fastapi_app):
+                startup_ready = await _wait_until(
+                    lambda: pipeline.get_pipeline_worker_status()["passes_completed"] >= 1,
+                    timeout=5.0,
+                )
+                _assert(startup_ready, "worker startup initial pass completed")
                 passes_before = pipeline.get_pipeline_worker_status()["passes_completed"]
                 status, resp, _ = await _asgi_request(
                     "POST",
@@ -885,6 +890,13 @@ def test_06_100_log_batch_multi_pass_draining() -> None:
                         )
 
                 drained = await _wait_until(_all_drained, timeout=12.0)
+                await _wait_until(
+                    lambda: (
+                        pipeline.get_pipeline_worker_status()["passes_completed"]
+                        - passes_before
+                    ) >= 4,
+                    timeout=5.0,
+                )
                 passes_after = pipeline.get_pipeline_worker_status()["passes_completed"]
 
                 with pipeline._SessionLocal() as sess:

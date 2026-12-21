@@ -11,6 +11,10 @@ const NAV_ITEMS = [
   { id: 'health',         icon: '💚', label: 'System Health' },
 ]
 
+const ADMIN_NAV_ITEMS = [
+  { id: 'admin',          icon: '🛡️', label: 'Admin Console' },
+]
+
 function getRoleBadgeClass(role) {
   switch (role) {
     case 'ADMIN':
@@ -24,8 +28,13 @@ function getRoleBadgeClass(role) {
   }
 }
 
-export default function Sidebar({ activePage, onNavigate, backendOnline }) {
-  const { user, role, isAuthenticated, isAuthDisabled, logout } = useAuth()
+export default function Sidebar({
+  activePage,
+  onNavigate,
+  backendOnline,
+  onOpenChangePassword,
+}) {
+  const { user, role, isAuthenticated, isAuthDisabled, isAdmin, logout } = useAuth()
   const [mobileOpen, setMobileOpen] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
   const [logoutError, setLogoutError] = useState('')
@@ -72,6 +81,17 @@ export default function Sidebar({ activePage, onNavigate, backendOnline }) {
   const showUsername = Boolean(rawUsername && rawUsername !== displayName)
   const verifiedRole =
     role === 'ADMIN' || role === 'ANALYST' || role === 'VIEWER' ? role : null
+  const canChangePassword =
+    isAuthenticated &&
+    !isAuthDisabled &&
+    Boolean(verifiedRole) &&
+    typeof onOpenChangePassword === 'function'
+
+  const handleOpenChangePassword = () => {
+    if (!canChangePassword || signingOutRef.current) return
+    setMobileOpen(false)
+    onOpenChangePassword()
+  }
 
   return (
     <>
@@ -109,6 +129,22 @@ export default function Sidebar({ activePage, onNavigate, backendOnline }) {
               {item.label}
             </button>
           ))}
+          {isAdmin && (
+            <>
+              <div className="sidebar-section-label">Administration</div>
+              {ADMIN_NAV_ITEMS.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`sidebar-nav-item${activePage === item.id ? ' active' : ''}`}
+                  onClick={() => handleNav(item.id)}
+                >
+                  <span className="sidebar-nav-icon">{item.icon}</span>
+                  {item.label}
+                </button>
+              ))}
+            </>
+          )}
         </nav>
 
         {/* Footer */}
@@ -186,6 +222,22 @@ export default function Sidebar({ activePage, onNavigate, backendOnline }) {
                 >
                   {logoutError}
                 </div>
+              )}
+
+              {canChangePassword && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleOpenChangePassword}
+                  disabled={signingOut}
+                  style={{
+                    width: '100%',
+                    justifyContent: 'center',
+                    marginBottom: 'var(--spacing-xs)',
+                  }}
+                >
+                  Change Password
+                </button>
               )}
 
               <button

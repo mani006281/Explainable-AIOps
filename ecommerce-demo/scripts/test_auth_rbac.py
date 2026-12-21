@@ -101,8 +101,12 @@ def _new_file_wal_engine(db_path: Path):
     return engine
 
 
+_env_vars_depth = 0
+
+
 @contextmanager
 def _isolated_env_vars(overrides: dict[str, str | None]):
+    global _env_vars_depth
     keys = set(overrides.keys()) | {
         "AIOPS_AUTH_ENABLED",
         "AIOPS_AUTH_SECRET",
@@ -112,7 +116,11 @@ def _isolated_env_vars(overrides: dict[str, str | None]):
         "AIOPS_AUTO_ANALYZE_LOGS",
     }
     saved = {k: os.environ.get(k) for k in keys}
+    entered_depth = _env_vars_depth
+    _env_vars_depth += 1
     try:
+        if entered_depth == 0 and "APP_ENV" not in overrides:
+            os.environ.pop("APP_ENV", None)
         for k, v in overrides.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -120,6 +128,7 @@ def _isolated_env_vars(overrides: dict[str, str | None]):
                 os.environ[k] = v
         yield
     finally:
+        _env_vars_depth -= 1
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -576,6 +585,71 @@ def test_enabled_auth_startup_fail_closed_validation() -> None:
             short_failed = True
         _assert(short_failed, "Lifespan startup fails closed when AIOPS_AUTH_SECRET < 32 chars")
 
+    for staging_env in ("staging", " STAGING "):
+        for auth_val in (None, "false"):
+            with _isolated_app_environment(), _isolated_env_vars(
+                {
+                    "APP_ENV": staging_env,
+                    "AIOPS_AUTH_ENABLED": auth_val,
+                    "AIOPS_AUTH_SECRET": _TEST_SECRET,
+                    "AIOPS_AUTO_ANALYZE_LOGS": "false",
+                }
+            ):
+                staging_failed = False
+                try:
+                    async def _boot_staging_fail():
+                        async with fastapi_app.router.lifespan_context(fastapi_app):
+                            pass
+                    asyncio.run(_boot_staging_fail())
+                except auth.AuthConfigurationError:
+                    staging_failed = True
+                _assert(
+                    staging_failed,
+                    f"Lifespan startup fails closed when APP_ENV={staging_env!r} and AIOPS_AUTH_ENABLED={auth_val!r}",
+                )
+
+    for unknown_env in ("producton", "stage", "local"):
+        for auth_val, secret_val in ((None, None), ("false", None), ("true", _TEST_SECRET)):
+            with _isolated_app_environment(), _isolated_env_vars(
+                {
+                    "APP_ENV": unknown_env,
+                    "AIOPS_AUTH_ENABLED": auth_val,
+                    "AIOPS_AUTH_SECRET": secret_val,
+                    "AIOPS_AUTO_ANALYZE_LOGS": "false",
+                }
+            ):
+                unknown_failed = False
+                try:
+                    async def _boot_unknown_fail():
+                        async with fastapi_app.router.lifespan_context(fastapi_app):
+                            pass
+                    asyncio.run(_boot_unknown_fail())
+                except auth.AuthConfigurationError:
+                    unknown_failed = True
+                _assert(
+                    unknown_failed,
+                    f"Lifespan startup fails closed for unknown APP_ENV={unknown_env!r} "
+                    f"(auth={auth_val!r})",
+                )
+
+    with _isolated_app_environment(), _isolated_env_vars(
+        {
+            "APP_ENV": "staging",
+            "AIOPS_AUTH_ENABLED": "true",
+            "AIOPS_AUTH_SECRET": _TEST_SECRET,
+            "AIOPS_AUTO_ANALYZE_LOGS": "false",
+        }
+    ):
+        async def _boot_staging_ok():
+            async with fastapi_app.router.lifespan_context(fastapi_app):
+                st_unauth, _, _ = await _asgi_request(fastapi_app, "GET", "/aiops/incidents")
+                _assert(
+                    st_unauth == 401,
+                    "APP_ENV='staging' with AIOPS_AUTH_ENABLED=true enforces auth (401)",
+                )
+
+        asyncio.run(_boot_staging_ok())
+
 
 def test_login_me_logout_and_full_rbac_matrix() -> None:
     print("\n[3-13, 15] Login, /me, logout, RBAC matrix, INGESTOR isolation, audit attribution, PII & health")
@@ -907,6 +981,73 @@ def test_login_me_logout_and_full_rbac_matrix() -> None:
                         _assert(
                             st_d_prod_anon == 401 and st_d_prod_adm == 404,
                             "/debug/test-latency unavailable in APP_ENV=production (anon=401, ADMIN=404)",
+                        )
+
+                    with _isolated_env_vars(
+                        {
+                            "AIOPS_AUTH_ENABLED": "true",
+                            "AIOPS_AUTH_SECRET": _TEST_SECRET,
+                            "APP_ENV": " DEVELOPMENT ",
+                        }
+                    ):
+                        st_d_norm_anal, _, _ = await _asgi_request(
+                            fastapi_app,
+                            "GET",
+                            "/debug/test-latency",
+                            query_string="delay_ms=0",
+                            headers=analyst_hdr,
+                        )
+                        st_d_norm_adm, _, _ = await _asgi_request(
+                            fastapi_app,
+                            "GET",
+                            "/debug/test-latency",
+                            query_string="delay_ms=0",
+                            headers=admin_hdr,
+                        )
+                        _assert(
+                            st_d_norm_anal == 403 and st_d_norm_adm == 200,
+                            "/debug/test-latency handles normalized APP_ENV=' DEVELOPMENT ' (ANALYST=403, ADMIN=200)",
+                        )
+
+                    with _isolated_env_vars(
+                        {
+                            "AIOPS_AUTH_ENABLED": "true",
+                            "AIOPS_AUTH_SECRET": _TEST_SECRET,
+                            "APP_ENV": "staging",
+                        }
+                    ):
+                        st_d_stg_anon, _, _ = await _asgi_request(
+                            fastapi_app, "GET", "/debug/test-latency", query_string="delay_ms=0"
+                        )
+                        st_d_stg_adm, _, _ = await _asgi_request(
+                            fastapi_app,
+                            "GET",
+                            "/debug/test-latency",
+                            query_string="delay_ms=0",
+                            headers=admin_hdr,
+                        )
+                        _assert(
+                            st_d_stg_anon == 401 and st_d_stg_adm == 404,
+                            "/debug/test-latency unavailable in APP_ENV=staging (anon=401, ADMIN=404)",
+                        )
+
+                    with _isolated_env_vars(
+                        {
+                            "AIOPS_AUTH_ENABLED": "true",
+                            "AIOPS_AUTH_SECRET": _TEST_SECRET,
+                            "APP_ENV": "producton",
+                        }
+                    ):
+                        st_d_unk_adm, _, _ = await _asgi_request(
+                            fastapi_app,
+                            "GET",
+                            "/debug/test-latency",
+                            query_string="delay_ms=0",
+                            headers=admin_hdr,
+                        )
+                        _assert(
+                            st_d_unk_adm == 503,
+                            "/debug/test-latency fails closed (503) for unknown APP_ENV",
                         )
 
                     with anomaly_detection._window_lock:

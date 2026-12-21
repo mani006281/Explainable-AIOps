@@ -45,7 +45,12 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from app.database import engine as default_engine
-from app.incident_models import AiopsApiKey, AiopsBase, AiopsUser
+from app.incident_models import (
+    AiopsAdminAuditEvent,
+    AiopsApiKey,
+    AiopsBase,
+    AiopsUser,
+)
 from app.logging.logger import get_logger
 
 
@@ -54,13 +59,24 @@ logger = get_logger()
 USER_ROLES: tuple[str, ...] = ("ADMIN", "ANALYST", "VIEWER")
 API_KEY_ROLE: str = "INGESTOR"
 
+LOCAL_APP_ENVS: tuple[str, ...] = ("", "development", "test", "testing")
+STRICT_AUTH_APP_ENVS: tuple[str, ...] = ("staging", "production", "prod")
+ALLOWED_APP_ENVS: tuple[str, ...] = LOCAL_APP_ENVS + STRICT_AUTH_APP_ENVS
+
 MIN_AUTH_SECRET_LENGTH: int = 32
 DEFAULT_AUTH_ENABLED: bool = False
 DEFAULT_TOKEN_TTL_MINUTES: int = 480
 MIN_TOKEN_TTL_MINUTES: int = 5
 MAX_TOKEN_TTL_MINUTES: int = 10080
 
+MIN_PASSWORD_LENGTH: int = 12
 MAX_PASSWORD_LENGTH: int = 128
+MAX_DISPLAY_NAME_LENGTH: int = 128
+MAX_API_KEY_NAME_LENGTH: int = 64
+DEFAULT_ADMIN_LIST_LIMIT: int = 100
+MAX_ADMIN_LIST_LIMIT: int = 500
+# Bounded offset aligned with log search pagination to prevent deep-offset DB scans.
+MAX_ADMIN_LIST_OFFSET: int = 10000
 MAX_TOKEN_LENGTH: int = 4096
 MAX_API_KEY_LENGTH: int = 256
 API_KEY_HASH_PREFIX: str = "sha256:"
@@ -79,6 +95,80 @@ DEFAULT_DEV_CORS_ORIGINS: tuple[str, ...] = (
 
 _USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{3,64}$")
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+_AUDIT_ACTION_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{2,64}$")
+_AUDIT_TARGET_TYPE_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{2,32}$")
+
+_AUDIT_SENSITIVE_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "current_password",
+        "new_password",
+        "confirm_password",
+        "password_hash",
+        "password_plain",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "secret",
+        "secret_key",
+        "auth_secret",
+        "signing_secret",
+        "signing_key",
+        "encryption_key",
+        "master_key",
+        "private_key",
+        "jwt",
+        "token",
+        "access_token",
+        "refresh_token",
+        "bearer_token",
+        "id_token",
+        "api_key",
+        "raw_key",
+        "key_hash",
+        "authorization",
+        "authorization_header",
+        "auth_header",
+        "cookie",
+        "set_cookie",
+        "credential",
+        "credentials",
+        "session_key",
+    }
+)
+_AUDIT_SAFE_TOKEN_OR_KEY_FIELDS: frozenset[str] = frozenset(
+    {
+        "token_version",
+        "key_id",
+        "key_prefix",
+    }
+)
+_AUDIT_SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "api_key",
+    "key_hash",
+    "private_key",
+    "signing_key",
+    "encryption_key",
+    "master_key",
+    "auth_header",
+    "authorization",
+    "bearer",
+    "jwt",
+    "cookie",
+    "credential",
+    "raw_key",
+)
+_AUDIT_SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\$argon2[a-z0-9$+,./=_-]+", re.IGNORECASE),
+    re.compile(r"\bak_[0-9a-f]{4,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
+    re.compile(r"\bsha256:[0-9a-fA-F]{16,}\b"),
+    re.compile(r"\bBearer\s+\S+", re.IGNORECASE),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])"),
+)
 
 _PASSWORD_HASHER = PasswordHasher(type=Argon2Type.ID)
 _DUMMY_HASH_LOCK = threading.Lock()
@@ -142,6 +232,22 @@ class DuplicateUsernameError(ValueError):
 
 class UserNotFoundError(LookupError):
     """Raised when a referenced user_id does not exist."""
+
+
+class ApiKeyNotFoundError(LookupError):
+    """Raised when a referenced key_id does not exist."""
+
+
+class AdminSafetyError(ValueError):
+    """Base error for administrative safety guard violations."""
+
+
+class SelfActionNotAllowedError(AdminSafetyError):
+    """Raised when an operator attempts self-deactivation or self-role-change."""
+
+
+class LastAdminProtectionError(AdminSafetyError):
+    """Raised when an operation would deactivate or demote the last active ADMIN."""
 
 
 # ---------------------------------------------------------------------------
@@ -267,21 +373,41 @@ def _validate_secret_value(raw_secret: Optional[str], *, required: bool) -> Opti
     return raw_secret
 
 
+def load_app_env() -> str:
+    """
+    Read, normalize, and validate APP_ENV against the allowed environment names.
+
+    Empty string (unset or whitespace-only) is permitted to preserve local and
+    non-auth test defaults; any unknown or misspelled non-empty value fails
+    closed with AuthConfigurationError.
+    """
+    app_env = os.getenv("APP_ENV", "").strip().lower()
+    if app_env not in ALLOWED_APP_ENVS:
+        raise AuthConfigurationError(
+            "Invalid APP_ENV value. Allowed values are: "
+            "development, test, testing, staging, production, prod (or unset)."
+        )
+    return app_env
+
+
 def load_auth_config(*, require_secret: Optional[bool] = None) -> AuthConfig:
     """
     Load and validate authentication environment configuration.
 
-    When APP_ENV is "production" or "prod", AIOPS_AUTH_ENABLED=true (along with a
-    valid >= 32-char AIOPS_AUTH_SECRET) is strictly required and fails closed with
-    AuthConfigurationError if missing or false.
-    Outside production, AIOPS_AUTH_ENABLED=false tolerates an unset AIOPS_AUTH_SECRET
-    unless require_secret=True so local development and non-auth tests run safely.
+    APP_ENV must normalize to empty or one of: development, test, testing,
+    staging, production, prod (unknown values fail closed with AuthConfigurationError).
+    When APP_ENV is "staging", "production", or "prod", AIOPS_AUTH_ENABLED=true
+    (along with a valid >= 32-char AIOPS_AUTH_SECRET) is strictly required and
+    fails closed with AuthConfigurationError if missing or false.
+    In local/test environments (empty, development, test, testing),
+    AIOPS_AUTH_ENABLED=false tolerates an unset AIOPS_AUTH_SECRET unless
+    require_secret=True so local development and non-auth tests run safely.
     """
-    app_env = os.getenv("APP_ENV", "").strip().lower()
+    app_env = load_app_env()
     auth_enabled = _parse_bool_env("AIOPS_AUTH_ENABLED", DEFAULT_AUTH_ENABLED)
-    if app_env in ("production", "prod") and not auth_enabled:
+    if app_env in STRICT_AUTH_APP_ENVS and not auth_enabled:
         raise AuthConfigurationError(
-            "Authentication must be enabled when APP_ENV is 'production' or 'prod' "
+            "Authentication must be enabled when APP_ENV is 'staging', 'production', or 'prod' "
             "(set AIOPS_AUTH_ENABLED=true and a >= 32-character AIOPS_AUTH_SECRET)."
         )
     ttl_minutes = _parse_int_env(
@@ -306,11 +432,12 @@ def load_cors_origins() -> list[str]:
     """
     Load explicit allowed CORS origins from AIOPS_CORS_ORIGINS.
 
-    In development (APP_ENV=development), defaults to the four local Vite origins
-    if AIOPS_CORS_ORIGINS is unset. Outside development, unset origins fail closed
-    to an empty list and wildcard origins ('*') are always rejected.
+    Validates APP_ENV via load_app_env(). In development (APP_ENV=development),
+    defaults to the four local Vite origins if AIOPS_CORS_ORIGINS is unset.
+    Outside development, unset origins fail closed to an empty list and
+    wildcard origins ('*') are always rejected.
     """
-    app_env = os.getenv("APP_ENV", "").strip().lower()
+    app_env = load_app_env()
     is_dev = app_env == "development"
     raw = os.getenv("AIOPS_CORS_ORIGINS")
 
@@ -393,16 +520,28 @@ def _open_session():
 # Password Security (Argon2id)
 # ---------------------------------------------------------------------------
 
-def _validate_password_input(plain_password: str) -> str:
+def _validate_password_input(
+    plain_password: str,
+    *,
+    min_length: Optional[int] = None,
+) -> str:
     if not isinstance(plain_password, str) or not plain_password or not plain_password.strip():
         raise InvalidPasswordError("Password must not be empty.")
     if "\x00" in plain_password:
         raise InvalidPasswordError("Password contains invalid characters.")
+    if min_length is not None and len(plain_password) < min_length:
+        raise InvalidPasswordError(
+            f"Password must contain at least {min_length} characters."
+        )
     if len(plain_password) > MAX_PASSWORD_LENGTH:
         raise InvalidPasswordError(
             f"Password must not exceed {MAX_PASSWORD_LENGTH} characters."
         )
     return plain_password
+
+
+def _validate_new_password(plain_password: str) -> str:
+    return _validate_password_input(plain_password, min_length=MIN_PASSWORD_LENGTH)
 
 
 def hash_password(plain_password: str) -> str:
@@ -429,6 +568,400 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Administrative Audit Recording & Sanitization (Append-Only)
+# ---------------------------------------------------------------------------
+
+def _is_sensitive_audit_key(key: str) -> bool:
+    normalized = key.strip().lower()
+    if (
+        normalized in _AUDIT_SAFE_TOKEN_OR_KEY_FIELDS
+        or normalized.endswith("_token_version")
+    ):
+        return False
+    if normalized in _AUDIT_SENSITIVE_KEYS:
+        return True
+    if any(token in normalized for token in _AUDIT_SENSITIVE_KEY_SUBSTRINGS):
+        return True
+    if (
+        normalized == "token"
+        or normalized.endswith("_token")
+        or normalized.startswith("token_")
+    ):
+        return True
+    return False
+
+
+def _scrub_audit_string(value: str) -> str:
+    scrubbed = value
+    for pattern in _AUDIT_SECRET_VALUE_PATTERNS:
+        scrubbed = pattern.sub("[REDACTED]", scrubbed)
+    if len(scrubbed) > 512:
+        scrubbed = scrubbed[:509] + "..."
+    return scrubbed
+
+
+def _sanitize_audit_value(value: Any, *, _depth: int = 0) -> Any:
+    if _depth >= 4:
+        return "[TRUNCATED]"
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, datetime):
+        return _format_dt(value)
+    if isinstance(value, str):
+        return _scrub_audit_string(value)
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_audit_value(item, _depth=_depth + 1)
+            for item in list(value)[:50]
+        ]
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            key_str = str(raw_k).strip()
+            if not key_str or _is_sensitive_audit_key(key_str):
+                continue
+            if len(key_str) > 64:
+                key_str = key_str[:64]
+            cleaned[key_str] = _sanitize_audit_value(raw_v, _depth=_depth + 1)
+            if len(cleaned) >= 50:
+                break
+        return cleaned
+    raise ValueError(f"Unsupported audit metadata value type: {type(value).__name__}.")
+
+
+def _sanitize_audit_details(
+    details: Optional[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    if details is None:
+        return None
+    if not isinstance(details, dict):
+        raise ValueError("Audit details must be a dictionary.")
+    return _sanitize_audit_value(details, _depth=0)
+
+
+def _validate_role_for_actor(role: Any, *, allow_ingestor: bool = False) -> str:
+    if not isinstance(role, str) or not role.strip():
+        raise InvalidRoleError("Actor role must be a non-empty string.")
+    cleaned_role = role.strip().upper()
+    if allow_ingestor and cleaned_role == API_KEY_ROLE:
+        return API_KEY_ROLE
+    return _validate_user_role(cleaned_role)
+
+
+def _resolve_actor(
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+    *,
+    allow_ingestor: bool = False,
+) -> tuple[Optional[str], Optional[str]]:
+    """
+    Resolve and validate an optional actor principal or (actor_id, actor_role).
+
+    * When no actor arguments are provided (all None), returns (None, None) to
+      represent an internal/system call without an authenticated operator; callers
+      must never treat (None, None) as an authenticated ADMIN.
+    * When any actor argument is provided, both a valid actor_id and a valid
+      actor_role are strictly required; incomplete dicts or unpaired IDs/roles
+      fail closed.
+    """
+    from_actor_id: Optional[str] = None
+    from_actor_role: Optional[str] = None
+
+    if actor is not None:
+        if isinstance(actor, AuthenticatedPrincipal):
+            if actor.principal_type != "user" and not allow_ingestor:
+                raise InvalidRoleError("Only operator users can perform this action.")
+            from_actor_id = _validate_identifier(actor.actor_id, "actor_id")
+            from_actor_role = _validate_role_for_actor(
+                actor.role, allow_ingestor=allow_ingestor
+            )
+        elif isinstance(actor, dict):
+            raw_id = actor.get("user_id") if "user_id" in actor else actor.get("actor_id")
+            if raw_id is None or not str(raw_id).strip():
+                raise ValueError(
+                    "Actor dictionary must include a valid 'user_id' or 'actor_id'."
+                )
+            if "role" not in actor or actor.get("role") is None or not str(actor.get("role")).strip():
+                raise ValueError("Actor dictionary must include a valid 'role'.")
+            from_actor_id = _validate_identifier(str(raw_id), "actor_id")
+            from_actor_role = _validate_role_for_actor(
+                actor.get("role"), allow_ingestor=allow_ingestor
+            )
+        else:
+            raise ValueError("actor must be an AuthenticatedPrincipal or dict.")
+
+    explicit_actor_id = (
+        _validate_identifier(actor_id, "actor_id")
+        if actor_id is not None
+        else None
+    )
+    explicit_actor_role = (
+        _validate_role_for_actor(actor_role, allow_ingestor=allow_ingestor)
+        if actor_role is not None
+        else None
+    )
+
+    if (
+        from_actor_id is not None
+        and explicit_actor_id is not None
+        and from_actor_id != explicit_actor_id
+    ):
+        raise ValueError("Conflicting actor_id arguments provided.")
+    if (
+        from_actor_role is not None
+        and explicit_actor_role is not None
+        and from_actor_role != explicit_actor_role
+    ):
+        raise ValueError("Conflicting actor_role arguments provided.")
+
+    resolved_id = explicit_actor_id if explicit_actor_id is not None else from_actor_id
+    resolved_role = (
+        explicit_actor_role if explicit_actor_role is not None else from_actor_role
+    )
+
+    if (resolved_id is None) != (resolved_role is None):
+        raise ValueError(
+            "Both actor_id and actor_role must be supplied together when specifying an actor."
+        )
+
+    return resolved_id, resolved_role
+
+
+def _require_admin_actor(
+    resolved_actor_id: Optional[str],
+    resolved_actor_role: Optional[str],
+) -> None:
+    """
+    Enforce ADMIN authorization whenever an actor is supplied to an admin-only
+    service helper. Omitted actors (None, None) are only allowed for explicitly
+    trusted internal/system call sites and are never treated as authenticated ADMINs.
+    """
+    if resolved_actor_id is not None and resolved_actor_role != "ADMIN":
+        raise InsufficientRoleError(
+            "Only ADMIN operators can perform administrative write operations."
+        )
+
+
+def _verify_admin_actor_in_session(
+    session,
+    resolved_actor_id: Optional[str],
+    resolved_actor_role: Optional[str],
+) -> None:
+    """Verify supplied actor role and, when persisted in DB, live active ADMIN status."""
+    _require_admin_actor(resolved_actor_id, resolved_actor_role)
+    if resolved_actor_id is None:
+        return
+    actor_row = session.execute(
+        select(AiopsUser).where(AiopsUser.user_id == resolved_actor_id)
+    ).scalar_one_or_none()
+    if actor_row is not None and (
+        not bool(actor_row.is_active) or actor_row.role != "ADMIN"
+    ):
+        raise InsufficientRoleError(
+            "Acting operator account is inactive or lacks ADMIN role."
+        )
+
+
+def serialize_admin_audit_event(row: AiopsAdminAuditEvent) -> dict:
+    """Serialize an AiopsAdminAuditEvent row without exposing sensitive fields."""
+    details = (
+        _sanitize_audit_details(row.details_json)
+        if isinstance(row.details_json, dict)
+        else row.details_json
+    )
+    return {
+        "audit_id": row.audit_id,
+        "action": row.action,
+        "actor_id": row.actor_id,
+        "actor_role": row.actor_role,
+        "target_type": row.target_type,
+        "target_id": row.target_id,
+        "details": details,
+        "created_at": _format_dt(row.created_at),
+    }
+
+
+_serialize_admin_audit_event = serialize_admin_audit_event
+
+
+def append_admin_audit_event(
+    session,
+    *,
+    action: str,
+    target_type: str,
+    target_id: str,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+    details: Optional[dict[str, Any]] = None,
+    created_at: Optional[datetime] = None,
+) -> AiopsAdminAuditEvent:
+    """
+    Append an AiopsAdminAuditEvent inside an active SQLAlchemy session.
+
+    Sanitizes details_json before adding the row; the caller owns transaction
+    commit/rollback so primary mutations and audit records succeed or fail together.
+    """
+    if not isinstance(action, str) or not _AUDIT_ACTION_PATTERN.match(action.strip()):
+        raise ValueError("Audit action must be 2-64 valid characters.")
+    if not isinstance(target_type, str) or not _AUDIT_TARGET_TYPE_PATTERN.match(target_type.strip()):
+        raise ValueError("Audit target_type must be 2-32 valid characters.")
+    clean_target_id = _validate_identifier(target_id, "target_id")
+    clean_actor_id, clean_actor_role = _resolve_actor(
+        actor_id=actor_id,
+        actor_role=actor_role,
+        allow_ingestor=True,
+    )
+    if created_at is not None and not isinstance(created_at, datetime):
+        raise ValueError("Audit created_at must be a datetime instance or None.")
+    sanitized_details = _sanitize_audit_details(details)
+    utc_created = _as_utc(created_at) or _utc_now()
+
+    event_row = AiopsAdminAuditEvent(
+        audit_id=f"AUD-{uuid.uuid4().hex[:16]}",
+        action=action.strip(),
+        actor_id=clean_actor_id,
+        actor_role=clean_actor_role,
+        target_type=target_type.strip(),
+        target_id=clean_target_id,
+        details_json=sanitized_details,
+        created_at=utc_created,
+    )
+    session.add(event_row)
+    return event_row
+
+
+def record_admin_audit_event(
+    *,
+    action: str,
+    target_type: str,
+    target_id: str,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+    details: Optional[dict[str, Any]] = None,
+) -> dict:
+    """Persist a single append-only AiopsAdminAuditEvent record atomically."""
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+        allow_ingestor=True,
+    )
+    try:
+        with _open_session() as session:
+            try:
+                row = append_admin_audit_event(
+                    session,
+                    action=action,
+                    target_type=target_type,
+                    target_id=target_id,
+                    actor_id=resolved_actor_id,
+                    actor_role=resolved_actor_role,
+                    details=details,
+                )
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+            session.refresh(row)
+            logger.info(
+                "AIOps: Recorded administrative audit event",
+                extra={
+                    "event": "auth_admin_audit_recorded",
+                    "context": {
+                        "audit_id": row.audit_id,
+                        "action": row.action,
+                        "target_type": row.target_type,
+                        "target_id": row.target_id,
+                    },
+                },
+            )
+            return serialize_admin_audit_event(row)
+    except (ValueError, InvalidRoleError, AuthDatabaseError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error recording admin audit event",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error recording administrative audit event.") from exc
+
+
+def _validate_pagination(limit: int, offset: int) -> tuple[int, int]:
+    if type(limit) is not int or limit < 1 or limit > MAX_ADMIN_LIST_LIMIT:
+        raise ValueError(
+            f"limit must be an integer between 1 and {MAX_ADMIN_LIST_LIMIT}."
+        )
+    if type(offset) is not int or offset < 0 or offset > MAX_ADMIN_LIST_OFFSET:
+        raise ValueError(
+            f"offset must be an integer between 0 and {MAX_ADMIN_LIST_OFFSET}."
+        )
+    return limit, offset
+
+
+def list_admin_audit_events(
+    *,
+    limit: int = DEFAULT_ADMIN_LIST_LIMIT,
+    offset: int = 0,
+    action: Optional[str] = None,
+    target_type: Optional[str] = None,
+    target_id: Optional[str] = None,
+    actor_id: Optional[str] = None,
+) -> list[dict]:
+    """Read-only listing of append-only administrative audit events (newest first)."""
+    clean_limit, clean_offset = _validate_pagination(limit, offset)
+    stmt = select(AiopsAdminAuditEvent)
+    if action is not None:
+        if not isinstance(action, str) or not _AUDIT_ACTION_PATTERN.match(action.strip()):
+            raise ValueError("Audit action must be 2-64 valid characters.")
+        stmt = stmt.where(AiopsAdminAuditEvent.action == action.strip())
+    if target_type is not None:
+        if not isinstance(target_type, str) or not _AUDIT_TARGET_TYPE_PATTERN.match(target_type.strip()):
+            raise ValueError("Audit target_type must be 2-32 valid characters.")
+        stmt = stmt.where(AiopsAdminAuditEvent.target_type == target_type.strip())
+    if target_id is not None:
+        stmt = stmt.where(
+            AiopsAdminAuditEvent.target_id == _validate_identifier(target_id, "target_id")
+        )
+    if actor_id is not None:
+        stmt = stmt.where(
+            AiopsAdminAuditEvent.actor_id == _validate_identifier(actor_id, "actor_id")
+        )
+
+    stmt = (
+        stmt.order_by(
+            AiopsAdminAuditEvent.created_at.desc(),
+            AiopsAdminAuditEvent.audit_id.desc(),
+        )
+        .limit(clean_limit)
+        .offset(clean_offset)
+    )
+    try:
+        with _open_session() as session:
+            rows = session.execute(stmt).scalars().all()
+            return [serialize_admin_audit_event(row) for row in rows]
+    except AuthDatabaseError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error listing admin audit events",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error listing administrative audit events.") from exc
+
+
+# ---------------------------------------------------------------------------
 # User Management
 # ---------------------------------------------------------------------------
 
@@ -439,6 +972,17 @@ def _validate_username(username: str) -> str:
     if not _USERNAME_PATTERN.match(cleaned):
         raise InvalidUsernameError(
             "Username must be 3-64 characters using letters, digits, '.', '_', or '-'."
+        )
+    return cleaned
+
+
+def _validate_display_name(display_name: str) -> str:
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise ValueError("Display name must not be empty.")
+    cleaned = display_name.strip()
+    if len(cleaned) > MAX_DISPLAY_NAME_LENGTH:
+        raise ValueError(
+            f"Display name must not exceed {MAX_DISPLAY_NAME_LENGTH} characters."
         )
     return cleaned
 
@@ -461,7 +1005,8 @@ def _validate_identifier(value: str, label: str) -> str:
     return cleaned
 
 
-def _serialize_user(user: AiopsUser) -> dict:
+def serialize_user(user: AiopsUser) -> dict:
+    """Serialize an AiopsUser record without exposing password_hash."""
     return {
         "user_id": user.user_id,
         "username": user.username,
@@ -475,6 +1020,120 @@ def _serialize_user(user: AiopsUser) -> dict:
     }
 
 
+_serialize_user = serialize_user
+
+
+def _build_active_admin_lock_query():
+    """
+    Build the deterministic active-ADMIN locking query.
+
+    In PostgreSQL READ COMMITTED, SELECT ... FOR UPDATE ordered by AiopsUser.id ASC
+    serializes concurrent ADMIN deactivation/demotion transactions before counting.
+    SQLite ignores FOR UPDATE and does not provide PostgreSQL row-level locking.
+    """
+    return (
+        select(AiopsUser.user_id)
+        .where(
+            and_(
+                AiopsUser.role == "ADMIN",
+                AiopsUser.is_active.is_(True),
+            )
+        )
+        .order_by(AiopsUser.id.asc())
+        .with_for_update()
+    )
+
+
+def _ensure_not_last_active_admin(
+    session,
+    target_user: AiopsUser,
+    *,
+    action_label: str,
+) -> None:
+    if not (bool(target_user.is_active) and target_user.role == "ADMIN"):
+        return
+    locked_active_admin_ids = session.execute(
+        _build_active_admin_lock_query()
+    ).scalars().all()
+    # Re-read target_user after acquiring row locks so concurrent PostgreSQL
+    # READ COMMITTED transitions committed ahead of this transaction are observed.
+    session.refresh(target_user)
+    if not (bool(target_user.is_active) and target_user.role == "ADMIN"):
+        return
+    other_active_admins = sum(
+        1 for admin_uid in locked_active_admin_ids if admin_uid != target_user.user_id
+    )
+    if other_active_admins == 0:
+        raise LastAdminProtectionError(
+            f"Cannot {action_label} the last active ADMIN account."
+        )
+
+
+def list_users(
+    *,
+    include_inactive: bool = True,
+    role: Optional[str] = None,
+    limit: int = DEFAULT_ADMIN_LIST_LIMIT,
+    offset: int = 0,
+) -> list[dict]:
+    """List AIOps operator accounts with safe serialized fields."""
+    if not isinstance(include_inactive, bool):
+        raise ValueError("include_inactive must be a boolean.")
+    clean_limit, clean_offset = _validate_pagination(limit, offset)
+    clean_role = _validate_user_role(role) if role is not None else None
+
+    stmt = select(AiopsUser)
+    if not include_inactive:
+        stmt = stmt.where(AiopsUser.is_active.is_(True))
+    if clean_role is not None:
+        stmt = stmt.where(AiopsUser.role == clean_role)
+    stmt = (
+        stmt.order_by(AiopsUser.created_at.asc(), AiopsUser.user_id.asc())
+        .limit(clean_limit)
+        .offset(clean_offset)
+    )
+
+    try:
+        with _open_session() as session:
+            rows = session.execute(stmt).scalars().all()
+            return [serialize_user(user) for user in rows]
+    except AuthDatabaseError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error listing operator accounts",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error listing users.") from exc
+
+
+def get_user_by_id(user_id: str) -> dict:
+    """Retrieve a single AIOps operator account by user_id."""
+    clean_user_id = _validate_identifier(user_id, "user_id")
+    try:
+        with _open_session() as session:
+            user = session.execute(
+                select(AiopsUser).where(AiopsUser.user_id == clean_user_id)
+            ).scalar_one_or_none()
+            if user is None:
+                raise UserNotFoundError(f"User '{clean_user_id}' not found.")
+            return serialize_user(user)
+    except (UserNotFoundError, AuthDatabaseError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error retrieving operator account",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error retrieving user.") from exc
+
+
 def create_user(
     username: str,
     display_name: str,
@@ -482,19 +1141,25 @@ def create_user(
     role: str,
     *,
     is_active: bool = True,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
 ) -> dict:
     """Create a persistent AIOps operator with an Argon2id password hash."""
     clean_username = _validate_username(username)
-    if not isinstance(display_name, str) or not display_name.strip():
-        raise ValueError("Display name must not be empty.")
-    clean_display = display_name.strip()
-    if len(clean_display) > 128:
-        raise ValueError("Display name must not exceed 128 characters.")
+    clean_display = _validate_display_name(display_name)
     clean_role = _validate_user_role(role)
     if not isinstance(is_active, bool):
         raise ValueError("is_active must be a boolean.")
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+    _require_admin_actor(resolved_actor_id, resolved_actor_role)
 
-    pw_hash = hash_password(password)
+    validated_password = _validate_new_password(password)
+    pw_hash = _PASSWORD_HASHER.hash(validated_password)
     now_dt = _utc_now()
     user_id = f"USR-{uuid.uuid4().hex[:16]}"
 
@@ -513,14 +1178,53 @@ def create_user(
 
     try:
         with _open_session() as session:
-            session.add(user)
             try:
+                _verify_admin_actor_in_session(
+                    session, resolved_actor_id, resolved_actor_role
+                )
+                session.add(user)
+                append_admin_audit_event(
+                    session,
+                    action="user_created",
+                    target_type="user",
+                    target_id=user_id,
+                    actor_id=resolved_actor_id,
+                    actor_role=resolved_actor_role,
+                    details={
+                        "username": clean_username,
+                        "role": clean_role,
+                        "is_active": is_active,
+                    },
+                    created_at=now_dt,
+                )
                 session.commit()
             except IntegrityError as exc:
                 session.rollback()
-                raise DuplicateUsernameError(
-                    f"Username '{clean_username}' already exists."
-                ) from exc
+                existing_username = None
+                try:
+                    existing_username = session.execute(
+                        select(AiopsUser.user_id).where(
+                            AiopsUser.username == clean_username
+                        )
+                    ).scalar_one_or_none()
+                except SQLAlchemyError:
+                    existing_username = None
+                err_detail = str(getattr(exc, "orig", exc) or exc).lower()
+                if existing_username is not None or "username" in err_detail:
+                    raise DuplicateUsernameError(
+                        f"Username '{clean_username}' already exists."
+                    ) from exc
+                logger.error(
+                    "AIOps: Database integrity error creating operator account",
+                    extra={
+                        "event": "auth_db_error",
+                        "context": {"error_type": type(exc).__name__},
+                    },
+                )
+                raise AuthDatabaseError("Database integrity error creating user.") from exc
+            except Exception:
+                session.rollback()
+                raise
             session.refresh(user)
             logger.info(
                 "AIOps: Created operator account",
@@ -529,10 +1233,8 @@ def create_user(
                     "context": {"user_id": user.user_id, "role": user.role},
                 },
             )
-            return _serialize_user(user)
-    except DuplicateUsernameError:
-        raise
-    except AuthDatabaseError:
+            return serialize_user(user)
+    except (DuplicateUsernameError, InsufficientRoleError, AuthDatabaseError):
         raise
     except SQLAlchemyError as exc:
         logger.error(
@@ -543,6 +1245,180 @@ def create_user(
             },
         )
         raise AuthDatabaseError("Database error creating user.") from exc
+
+
+def update_user_profile(
+    user_id: str,
+    *,
+    display_name: Optional[str] = None,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
+    """Update permitted profile fields (display_name) and record an audit event."""
+    clean_user_id = _validate_identifier(user_id, "user_id")
+    if display_name is None:
+        raise ValueError("At least one permitted profile field must be provided.")
+    clean_display = _validate_display_name(display_name)
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+    _require_admin_actor(resolved_actor_id, resolved_actor_role)
+
+    try:
+        with _open_session() as session:
+            try:
+                _verify_admin_actor_in_session(
+                    session, resolved_actor_id, resolved_actor_role
+                )
+                user = session.execute(
+                    select(AiopsUser).where(AiopsUser.user_id == clean_user_id)
+                ).scalar_one_or_none()
+                if user is None:
+                    raise UserNotFoundError(f"User '{clean_user_id}' not found.")
+                if user.display_name != clean_display:
+                    now_dt = _utc_now()
+                    user.display_name = clean_display
+                    user.updated_at = now_dt
+                    append_admin_audit_event(
+                        session,
+                        action="user_profile_updated",
+                        target_type="user",
+                        target_id=clean_user_id,
+                        actor_id=resolved_actor_id,
+                        actor_role=resolved_actor_role,
+                        details={"updated_fields": ["display_name"]},
+                        created_at=now_dt,
+                    )
+                    session.commit()
+                    session.refresh(user)
+                    logger.info(
+                        "AIOps: Updated operator profile",
+                        extra={
+                            "event": "auth_user_profile_updated",
+                            "context": {"user_id": clean_user_id},
+                        },
+                    )
+                return serialize_user(user)
+            except Exception:
+                session.rollback()
+                raise
+    except (UserNotFoundError, InsufficientRoleError, AuthDatabaseError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error updating operator profile",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error updating user profile.") from exc
+
+
+def update_user_role(
+    user_id: str,
+    role: str,
+    *,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
+    """
+    Change an operator's role strictly within ADMIN/ANALYST/VIEWER.
+
+    Prevents self-demotion/self-role-change and protects the last active ADMIN.
+    """
+    clean_user_id = _validate_identifier(user_id, "user_id")
+    clean_role = _validate_user_role(role)
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+    _require_admin_actor(resolved_actor_id, resolved_actor_role)
+
+    try:
+        with _open_session() as session:
+            try:
+                _verify_admin_actor_in_session(
+                    session, resolved_actor_id, resolved_actor_role
+                )
+                user = session.execute(
+                    select(AiopsUser).where(AiopsUser.user_id == clean_user_id)
+                ).scalar_one_or_none()
+                if user is None:
+                    raise UserNotFoundError(f"User '{clean_user_id}' not found.")
+
+                if (
+                    resolved_actor_id is not None
+                    and resolved_actor_id == user.user_id
+                    and clean_role != user.role
+                ):
+                    raise SelfActionNotAllowedError(
+                        "Operators cannot change or demote their own role."
+                    )
+
+                if user.role == "ADMIN" and clean_role != "ADMIN":
+                    _ensure_not_last_active_admin(
+                        session,
+                        user,
+                        action_label="demote",
+                    )
+
+                if user.role != clean_role:
+                    previous_role = user.role
+                    now_dt = _utc_now()
+                    user.role = clean_role
+                    user.updated_at = now_dt
+                    append_admin_audit_event(
+                        session,
+                        action="user_role_changed",
+                        target_type="user",
+                        target_id=clean_user_id,
+                        actor_id=resolved_actor_id,
+                        actor_role=resolved_actor_role,
+                        details={
+                            "previous_role": previous_role,
+                            "new_role": clean_role,
+                        },
+                        created_at=now_dt,
+                    )
+                    session.commit()
+                    session.refresh(user)
+                    logger.info(
+                        "AIOps: Updated operator role",
+                        extra={
+                            "event": "auth_user_role_updated",
+                            "context": {
+                                "user_id": clean_user_id,
+                                "previous_role": previous_role,
+                                "new_role": clean_role,
+                            },
+                        },
+                    )
+                return serialize_user(user)
+            except Exception:
+                session.rollback()
+                raise
+    except (
+        UserNotFoundError,
+        InsufficientRoleError,
+        AdminSafetyError,
+        AuthDatabaseError,
+    ):
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error updating operator role",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error updating user role.") from exc
 
 
 def authenticate_user(username: str, password: str) -> AuthenticatedPrincipal:
@@ -635,31 +1511,98 @@ def bump_token_version(user_id: str) -> int:
         raise AuthDatabaseError("Database error updating token version.") from exc
 
 
-def set_user_active(user_id: str, is_active: bool) -> dict:
-    """Enable or disable an operator account in PostgreSQL."""
+def set_user_active(
+    user_id: str,
+    is_active: bool,
+    *,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
+    """
+    Enable or disable an operator account safely with token revocation & audit trail.
+
+    Deactivating an account increments token_version so existing JWTs remain
+    invalidated even if the account is later reactivated. Prevents self-deactivation
+    and prevents deactivation of the last active ADMIN.
+    """
     clean_user_id = _validate_identifier(user_id, "user_id")
     if not isinstance(is_active, bool):
         raise ValueError("is_active must be a boolean.")
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+    _require_admin_actor(resolved_actor_id, resolved_actor_role)
+
     try:
         with _open_session() as session:
-            user = session.execute(
-                select(AiopsUser).where(AiopsUser.user_id == clean_user_id)
-            ).scalar_one_or_none()
-            if user is None:
-                raise UserNotFoundError(f"User '{clean_user_id}' not found.")
-            user.is_active = is_active
-            user.updated_at = _utc_now()
-            session.commit()
-            session.refresh(user)
-            logger.info(
-                "AIOps: Updated operator active status",
-                extra={
-                    "event": "auth_user_status_updated",
-                    "context": {"user_id": clean_user_id, "is_active": is_active},
-                },
-            )
-            return _serialize_user(user)
-    except (UserNotFoundError, AuthDatabaseError):
+            try:
+                _verify_admin_actor_in_session(
+                    session, resolved_actor_id, resolved_actor_role
+                )
+                user = session.execute(
+                    select(AiopsUser).where(AiopsUser.user_id == clean_user_id)
+                ).scalar_one_or_none()
+                if user is None:
+                    raise UserNotFoundError(f"User '{clean_user_id}' not found.")
+
+                if not is_active:
+                    if resolved_actor_id is not None and resolved_actor_id == user.user_id:
+                        raise SelfActionNotAllowedError(
+                            "Administrators cannot deactivate their own account."
+                        )
+                    _ensure_not_last_active_admin(
+                        session,
+                        user,
+                        action_label="deactivate",
+                    )
+
+                was_active = bool(user.is_active)
+                if was_active != is_active:
+                    now_dt = _utc_now()
+                    user.is_active = is_active
+                    user.updated_at = now_dt
+                    if not is_active:
+                        user.token_version = int(user.token_version) + 1
+                    append_admin_audit_event(
+                        session,
+                        action="user_deactivated" if not is_active else "user_activated",
+                        target_type="user",
+                        target_id=clean_user_id,
+                        actor_id=resolved_actor_id,
+                        actor_role=resolved_actor_role,
+                        details={
+                            "previous_is_active": was_active,
+                            "new_is_active": is_active,
+                            "token_version": int(user.token_version),
+                        },
+                        created_at=now_dt,
+                    )
+                    session.commit()
+                    session.refresh(user)
+                    logger.info(
+                        "AIOps: Updated operator active status",
+                        extra={
+                            "event": "auth_user_status_updated",
+                            "context": {
+                                "user_id": clean_user_id,
+                                "is_active": is_active,
+                                "token_version": int(user.token_version),
+                            },
+                        },
+                    )
+                return serialize_user(user)
+            except Exception:
+                session.rollback()
+                raise
+    except (
+        UserNotFoundError,
+        InsufficientRoleError,
+        AdminSafetyError,
+        AuthDatabaseError,
+    ):
         raise
     except SQLAlchemyError as exc:
         logger.error(
@@ -670,6 +1613,175 @@ def set_user_active(user_id: str, is_active: bool) -> dict:
             },
         )
         raise AuthDatabaseError("Database error updating user active state.") from exc
+
+
+def change_user_password(
+    user_id: str,
+    current_password: str,
+    new_password: str,
+    *,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
+    """
+    Change an active user's password after verifying current_password.
+
+    Enforces MIN_PASSWORD_LENGTH on new_password while preserving verification
+    compatibility for legacy password hashes. Increments token_version and
+    records a non-sensitive audit event in the same transaction.
+    """
+    clean_user_id = _validate_identifier(user_id, "user_id")
+    validated_new = _validate_new_password(new_password)
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+
+    try:
+        with _open_session() as session:
+            try:
+                user = session.execute(
+                    select(AiopsUser).where(AiopsUser.user_id == clean_user_id)
+                ).scalar_one_or_none()
+                if user is None:
+                    raise UserNotFoundError(f"User '{clean_user_id}' not found.")
+                if resolved_actor_id is not None and resolved_actor_id != user.user_id:
+                    raise InsufficientRoleError(
+                        "Users may only change their own password."
+                    )
+                if not user.is_active:
+                    raise InactiveAccountError("User account is inactive.")
+                if not verify_password(current_password, user.password_hash):
+                    raise InvalidCredentialsError("Current password is incorrect.")
+
+                now_dt = _utc_now()
+                new_version = int(user.token_version) + 1
+                user.password_hash = _PASSWORD_HASHER.hash(validated_new)
+                user.token_version = new_version
+                user.updated_at = now_dt
+                append_admin_audit_event(
+                    session,
+                    action="user_password_changed",
+                    target_type="user",
+                    target_id=clean_user_id,
+                    actor_id=resolved_actor_id or user.user_id,
+                    actor_role=resolved_actor_role or user.role,
+                    details={"token_version": new_version},
+                    created_at=now_dt,
+                )
+                session.commit()
+                session.refresh(user)
+                logger.info(
+                    "AIOps: Operator password updated",
+                    extra={
+                        "event": "auth_user_password_changed",
+                        "context": {
+                            "user_id": clean_user_id,
+                            "token_version": new_version,
+                        },
+                    },
+                )
+                return serialize_user(user)
+            except Exception:
+                session.rollback()
+                raise
+    except (
+        UserNotFoundError,
+        InsufficientRoleError,
+        InvalidCredentialsError,
+        AuthDatabaseError,
+    ):
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error changing user password",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error changing password.") from exc
+
+
+def reset_user_password(
+    user_id: str,
+    new_password: str,
+    *,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
+    """
+    Administrator-initiated password reset.
+
+    Requires new_password >= MIN_PASSWORD_LENGTH, increments token_version,
+    and records a non-sensitive audit event in the same transaction.
+    """
+    clean_user_id = _validate_identifier(user_id, "user_id")
+    validated_new = _validate_new_password(new_password)
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+    _require_admin_actor(resolved_actor_id, resolved_actor_role)
+
+    try:
+        with _open_session() as session:
+            try:
+                _verify_admin_actor_in_session(
+                    session, resolved_actor_id, resolved_actor_role
+                )
+                user = session.execute(
+                    select(AiopsUser).where(AiopsUser.user_id == clean_user_id)
+                ).scalar_one_or_none()
+                if user is None:
+                    raise UserNotFoundError(f"User '{clean_user_id}' not found.")
+
+                now_dt = _utc_now()
+                new_version = int(user.token_version) + 1
+                user.password_hash = _PASSWORD_HASHER.hash(validated_new)
+                user.token_version = new_version
+                user.updated_at = now_dt
+                append_admin_audit_event(
+                    session,
+                    action="user_password_reset",
+                    target_type="user",
+                    target_id=clean_user_id,
+                    actor_id=resolved_actor_id,
+                    actor_role=resolved_actor_role,
+                    details={"token_version": new_version},
+                    created_at=now_dt,
+                )
+                session.commit()
+                session.refresh(user)
+                logger.info(
+                    "AIOps: Administrator reset operator password",
+                    extra={
+                        "event": "auth_user_password_reset",
+                        "context": {
+                            "user_id": clean_user_id,
+                            "token_version": new_version,
+                        },
+                    },
+                )
+                return serialize_user(user)
+            except Exception:
+                session.rollback()
+                raise
+    except (UserNotFoundError, InsufficientRoleError, AuthDatabaseError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error resetting user password",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error resetting password.") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -851,7 +1963,8 @@ def _extract_api_key_prefix(raw_key: str) -> Optional[str]:
     return prefix
 
 
-def _serialize_api_key(row: AiopsApiKey) -> dict:
+def serialize_api_key(row: AiopsApiKey) -> dict:
+    """Serialize an AiopsApiKey row without exposing key_hash or plaintext key."""
     return {
         "key_id": row.key_id,
         "name": row.name,
@@ -865,28 +1978,68 @@ def _serialize_api_key(row: AiopsApiKey) -> dict:
     }
 
 
-def generate_api_key(
+_serialize_api_key = serialize_api_key
+
+
+def _validate_api_key_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("API key name must not be empty.")
+    cleaned = name.strip()
+    if len(cleaned) > MAX_API_KEY_NAME_LENGTH:
+        raise ValueError(
+            f"API key name must not exceed {MAX_API_KEY_NAME_LENGTH} characters."
+        )
+    return cleaned
+
+
+def _validate_api_key_expiry(
+    expires_at: Optional[datetime],
+    *,
+    allow_expired: bool = False,
+) -> Optional[datetime]:
+    if expires_at is None:
+        return None
+    if not isinstance(expires_at, datetime):
+        raise ValueError("expires_at must be a datetime instance.")
+    utc_expires_at = _as_utc(expires_at)
+    if utc_expires_at is None:
+        return None
+    if not allow_expired and utc_expires_at <= _utc_now():
+        raise ValueError("API key expiration timestamp must be in the future.")
+    return utc_expires_at
+
+
+def _create_api_key_record(
     name: str,
     *,
     created_by: Optional[str] = None,
     expires_at: Optional[datetime] = None,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+    allow_expired: bool = False,
 ) -> dict:
-    """
-    Generate an INGESTOR-only API key, persist only prefix + SHA-256 hash,
-    and return the plaintext secret ONCE in the response dict.
-    """
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("API key name must not be empty.")
-    clean_name = name.strip()
-    if len(clean_name) > 64:
-        raise ValueError("API key name must not exceed 64 characters.")
-
+    clean_name = _validate_api_key_name(name)
     clean_created_by: Optional[str] = None
     if created_by is not None:
         clean_created_by = _validate_identifier(created_by, "created_by")
 
-    utc_expires_at = _as_utc(expires_at)
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+    _require_admin_actor(resolved_actor_id, resolved_actor_role)
+    utc_expires_at = _validate_api_key_expiry(
+        expires_at,
+        allow_expired=allow_expired,
+    )
 
+    effective_created_by = (
+        clean_created_by if clean_created_by is not None else resolved_actor_id
+    )
+
+    now_dt = _utc_now()
     key_id = f"KEY-{uuid.uuid4().hex[:16]}"
     key_prefix = f"ak_{secrets.token_hex(4)}"
     raw_key = f"{key_prefix}.{secrets.token_urlsafe(32)}"
@@ -900,15 +2053,41 @@ def generate_api_key(
         role=API_KEY_ROLE,
         is_active=True,
         expires_at=utc_expires_at,
-        created_by=clean_created_by,
-        created_at=_utc_now(),
+        created_by=effective_created_by,
+        created_at=now_dt,
         last_used_at=None,
     )
 
+    audit_details: dict[str, Any] = {
+        "name": clean_name,
+        "key_prefix": key_prefix,
+        "role": API_KEY_ROLE,
+        "expires_at": _format_dt(utc_expires_at),
+    }
+    if effective_created_by is not None:
+        audit_details["created_by"] = effective_created_by
+
     try:
         with _open_session() as session:
-            session.add(row)
-            session.commit()
+            try:
+                _verify_admin_actor_in_session(
+                    session, resolved_actor_id, resolved_actor_role
+                )
+                session.add(row)
+                append_admin_audit_event(
+                    session,
+                    action="api_key_created",
+                    target_type="api_key",
+                    target_id=key_id,
+                    actor_id=resolved_actor_id,
+                    actor_role=resolved_actor_role,
+                    details=audit_details,
+                    created_at=now_dt,
+                )
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
             session.refresh(row)
             logger.info(
                 "AIOps: Generated INGESTOR API key",
@@ -921,10 +2100,10 @@ def generate_api_key(
                     },
                 },
             )
-            payload = _serialize_api_key(row)
+            payload = serialize_api_key(row)
             payload["api_key"] = raw_key
             return payload
-    except AuthDatabaseError:
+    except (InsufficientRoleError, AuthDatabaseError):
         raise
     except SQLAlchemyError as exc:
         logger.error(
@@ -935,6 +2114,122 @@ def generate_api_key(
             },
         )
         raise AuthDatabaseError("Database error creating API key.") from exc
+
+
+def create_api_key(
+    name: str,
+    *,
+    created_by: Optional[str] = None,
+    expires_at: Optional[datetime] = None,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
+    """
+    Provision an INGESTOR-only API key with future-expiry enforcement and audit logging.
+
+    Stage 2.3 API-key provisioning routes must call create_api_key() exclusively.
+    Returns serialized metadata plus the plaintext api_key ONCE in the creation result.
+    """
+    return _create_api_key_record(
+        name,
+        created_by=created_by,
+        expires_at=expires_at,
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+        allow_expired=False,
+    )
+
+
+def generate_api_key(
+    name: str,
+    *,
+    created_by: Optional[str] = None,
+    expires_at: Optional[datetime] = None,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+    allow_expired: bool = True,
+) -> dict:
+    """
+    Legacy/internal INGESTOR API key generator retained for existing callers/tests.
+
+    Preserves `allow_expired=True` by default for existing test fixtures;
+    administrative provisioning routes (Stage 2.3+) must use `create_api_key()`,
+    which strictly rejects already-expired timestamps.
+    """
+    # Legacy compatibility wrapper: keep allow_expired=True default for existing callers.
+    return _create_api_key_record(
+        name,
+        created_by=created_by,
+        expires_at=expires_at,
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+        allow_expired=allow_expired,
+    )
+
+
+def list_api_keys(
+    *,
+    include_inactive: bool = True,
+    limit: int = DEFAULT_ADMIN_LIST_LIMIT,
+    offset: int = 0,
+) -> list[dict]:
+    """List provisioned INGESTOR API keys without exposing raw keys or hashes."""
+    if not isinstance(include_inactive, bool):
+        raise ValueError("include_inactive must be a boolean.")
+    clean_limit, clean_offset = _validate_pagination(limit, offset)
+
+    stmt = select(AiopsApiKey)
+    if not include_inactive:
+        stmt = stmt.where(AiopsApiKey.is_active.is_(True))
+    stmt = (
+        stmt.order_by(AiopsApiKey.created_at.desc(), AiopsApiKey.key_id.asc())
+        .limit(clean_limit)
+        .offset(clean_offset)
+    )
+
+    try:
+        with _open_session() as session:
+            rows = session.execute(stmt).scalars().all()
+            return [serialize_api_key(row) for row in rows]
+    except AuthDatabaseError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error listing API keys",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error listing API keys.") from exc
+
+
+def get_api_key_by_id(key_id: str) -> dict:
+    """Retrieve a single INGESTOR API key record without exposing raw key or hash."""
+    clean_key_id = _validate_identifier(key_id, "key_id")
+    try:
+        with _open_session() as session:
+            row = session.execute(
+                select(AiopsApiKey).where(AiopsApiKey.key_id == clean_key_id)
+            ).scalar_one_or_none()
+            if row is None:
+                raise ApiKeyNotFoundError(f"API key '{clean_key_id}' not found.")
+            return serialize_api_key(row)
+    except (ApiKeyNotFoundError, AuthDatabaseError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error retrieving API key",
+            extra={
+                "event": "auth_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        raise AuthDatabaseError("Database error retrieving API key.") from exc
 
 
 def authenticate_api_key(raw_key: str) -> AuthenticatedPrincipal:
@@ -1027,27 +2322,64 @@ def authenticate_api_key(raw_key: str) -> AuthenticatedPrincipal:
     return principal
 
 
-def revoke_api_key(key_id: str) -> bool:
-    """Deactivate an INGESTOR API key by key_id. Returns True if found."""
+def _revoke_api_key_record_internal(
+    key_id: str,
+    *,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
     clean_key_id = _validate_identifier(key_id, "key_id")
+    resolved_actor_id, resolved_actor_role = _resolve_actor(
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+    _require_admin_actor(resolved_actor_id, resolved_actor_role)
     try:
         with _open_session() as session:
-            row = session.execute(
-                select(AiopsApiKey).where(AiopsApiKey.key_id == clean_key_id)
-            ).scalar_one_or_none()
-            if row is None:
-                return False
-            row.is_active = False
-            session.commit()
-            logger.info(
-                "AIOps: Revoked API key",
-                extra={
-                    "event": "auth_api_key_revoked",
-                    "context": {"key_id": row.key_id, "key_prefix": row.key_prefix},
-                },
-            )
-            return True
-    except AuthDatabaseError:
+            try:
+                _verify_admin_actor_in_session(
+                    session, resolved_actor_id, resolved_actor_role
+                )
+                row = session.execute(
+                    select(AiopsApiKey).where(AiopsApiKey.key_id == clean_key_id)
+                ).scalar_one_or_none()
+                if row is None:
+                    raise ApiKeyNotFoundError(f"API key '{clean_key_id}' not found.")
+                if row.is_active:
+                    now_dt = _utc_now()
+                    row.is_active = False
+                    append_admin_audit_event(
+                        session,
+                        action="api_key_revoked",
+                        target_type="api_key",
+                        target_id=clean_key_id,
+                        actor_id=resolved_actor_id,
+                        actor_role=resolved_actor_role,
+                        details={
+                            "name": row.name,
+                            "key_prefix": row.key_prefix,
+                        },
+                        created_at=now_dt,
+                    )
+                    session.commit()
+                    session.refresh(row)
+                    logger.info(
+                        "AIOps: Revoked API key",
+                        extra={
+                            "event": "auth_api_key_revoked",
+                            "context": {
+                                "key_id": row.key_id,
+                                "key_prefix": row.key_prefix,
+                            },
+                        },
+                    )
+                return serialize_api_key(row)
+            except Exception:
+                session.rollback()
+                raise
+    except (ApiKeyNotFoundError, InsufficientRoleError, AuthDatabaseError):
         raise
     except SQLAlchemyError as exc:
         logger.error(
@@ -1058,6 +2390,45 @@ def revoke_api_key(key_id: str) -> bool:
             },
         )
         raise AuthDatabaseError("Database error revoking API key.") from exc
+
+
+def revoke_api_key_record(
+    key_id: str,
+    *,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
+    """
+    Deactivate an INGESTOR API key, record its audit event, and return its safe
+    serialized metadata from the same transaction (never exposing raw key or hash).
+    """
+    return _revoke_api_key_record_internal(
+        key_id,
+        actor=actor,
+        actor_id=actor_id,
+        actor_role=actor_role,
+    )
+
+
+def revoke_api_key(
+    key_id: str,
+    *,
+    actor: Optional[Union[AuthenticatedPrincipal, dict]] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> bool:
+    """Deactivate an INGESTOR API key by key_id and record an audit event. Returns True if found."""
+    try:
+        _revoke_api_key_record_internal(
+            key_id,
+            actor=actor,
+            actor_id=actor_id,
+            actor_role=actor_role,
+        )
+        return True
+    except ApiKeyNotFoundError:
+        return False
 
 
 # ---------------------------------------------------------------------------

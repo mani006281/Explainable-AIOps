@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import re
 import time
 import uuid
@@ -13,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 import app.auth as auth_module
 import app.incident_store as incident_store_module
@@ -28,6 +28,7 @@ from app.auth import (
     create_access_token,
     get_current_user,
     init_auth_store,
+    load_app_env,
     load_auth_config,
     load_cors_origins,
     require_ingestor_if_enabled,
@@ -64,13 +65,16 @@ from app.incident_store import (
 
 from app.log_ingestion import (
     DEFAULT_LOG_QUERY_LIMIT,
+    DEFAULT_SUMMARY_SERVICES_LIMIT,
     LogDatabaseError,
     MAX_BATCH_INGEST_SIZE,
     MAX_CORRELATION_WINDOW_SECONDS,
     MAX_LOG_QUERY_LIMIT,
     MAX_LOG_QUERY_OFFSET,
     MAX_SEARCH_QUERY_LENGTH,
+    MAX_SUMMARY_SERVICES_LIMIT,
     get_incident_logs,
+    get_log_summary,
     ingest_log_batch,
     init_log_store,
     query_logs,
@@ -79,12 +83,14 @@ from app.log_ingestion import (
 )
 
 from app.log_anomaly_pipeline import (
+    get_pipeline_worker_status,
     init_pipeline_store,
     notify_pipeline_worker,
     start_pipeline_worker,
     stop_pipeline_worker,
 )
 
+from app.admin_routes import router as admin_router
 from app.routes.products import router as products_router
 from app.routes.users import router as users_router
 from app.routes.orders import router as orders_router
@@ -97,19 +103,51 @@ async def lifespan(_app: FastAPI):
     """Safely initialize AIOps persistent stores, auth validation, and pipeline worker."""
     cfg = load_auth_config(require_secret=None)
     load_cors_origins()
-    await asyncio.to_thread(init_incident_store)
-    await asyncio.to_thread(init_log_store)
-    if cfg.auth_enabled or (
-        incident_store_module._active_engine is default_engine
-        or auth_module._active_engine is not default_engine
-    ):
-        await asyncio.to_thread(init_auth_store)
-    await asyncio.to_thread(init_pipeline_store)
-    await asyncio.to_thread(start_pipeline_worker)
+    primary_exc: Optional[BaseException] = None
     try:
+        await asyncio.to_thread(init_incident_store)
+        await asyncio.to_thread(init_log_store)
+        if cfg.auth_enabled or (
+            incident_store_module._active_engine is default_engine
+            or auth_module._active_engine is not default_engine
+        ):
+            await asyncio.to_thread(init_auth_store)
+        await asyncio.to_thread(init_pipeline_store)
+        await asyncio.to_thread(start_pipeline_worker)
         yield
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
-        await asyncio.to_thread(stop_pipeline_worker)
+        try:
+            stopped = await asyncio.to_thread(stop_pipeline_worker)
+            worker_status = get_pipeline_worker_status()
+            worker_alive = bool(worker_status.get("thread_alive"))
+
+            if not stopped or worker_alive:
+                logger.warning(
+                    "AIOps: Pipeline worker remained alive after shutdown; "
+                    "skipping default database engine disposal",
+                    extra={
+                        "event": "lifespan_engine_dispose_skipped",
+                        "context": {
+                            "stopped": bool(stopped),
+                            "thread_alive": worker_alive,
+                        },
+                    },
+                )
+            else:
+                await asyncio.to_thread(default_engine.dispose)
+        except Exception as cleanup_exc:
+            logger.warning(
+                "AIOps: Error during lifespan shutdown cleanup",
+                extra={
+                    "event": "lifespan_cleanup_error",
+                    "context": {"error_type": type(cleanup_exc).__name__},
+                },
+            )
+            if primary_exc is None:
+                raise
 
 
 app = FastAPI(
@@ -422,6 +460,7 @@ app.include_router(users_router)
 app.include_router(orders_router)
 app.include_router(order_items_router)
 app.include_router(payments_router)
+app.include_router(admin_router)
 
 
 # ---------------------------------------------------------
@@ -447,8 +486,23 @@ def health_check():
 
 @app.get("/health/database")
 def database_health():
-
-    test_database_connection()
+    try:
+        test_database_connection()
+    except SQLAlchemyError as exc:
+        logger.warning(
+            "Database health check failed",
+            extra={
+                "event": "database_health_check_failed",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "database": "postgresql",
+                "status": "unavailable",
+            },
+        )
 
     return {
         "database": "postgresql",
@@ -956,9 +1010,16 @@ async def aiops_ingest_logs(request: Request):
 async def aiops_search_logs(
     q: Optional[str] = Query(default=None, max_length=MAX_SEARCH_QUERY_LENGTH),
     severity: Optional[str] = Query(default=None),
+    severities: Optional[list[str]] = Query(default=None),
     service: Optional[str] = Query(default=None, max_length=64),
     endpoint: Optional[str] = Query(default=None, max_length=255),
     request_id: Optional[str] = Query(default=None, max_length=64),
+    status_code: Optional[int] = Query(default=None, ge=100, le=599),
+    status_class: Optional[str] = Query(default=None, max_length=8),
+    error_type: Optional[str] = Query(default=None, max_length=128),
+    source: Optional[str] = Query(default=None, max_length=32),
+    method: Optional[str] = Query(default=None, max_length=16),
+    min_response_time_ms: Optional[float] = Query(default=None, ge=0.0),
     start_time: Optional[str] = Query(default=None, max_length=64),
     end_time: Optional[str] = Query(default=None, max_length=64),
     sort_by: str = Query(default="timestamp_utc"),
@@ -976,21 +1037,71 @@ async def aiops_search_logs(
     """
     Search, filter, sort, and paginate structured logs from `aiops_logs`
     (with safe `memory_fallback` degradation when PostgreSQL is unavailable).
+
+    Supports both single `severity` (e.g. `severity=ERROR`) and multi-value
+    `severities` (`?severities=ERROR&severities=CRITICAL` or
+    `?severities=ERROR,CRITICAL`).
     """
     try:
         result = await asyncio.to_thread(
             query_logs,
             q=q,
             severity=severity,
+            severities=severities,
             service=service,
             endpoint=endpoint,
             request_id=request_id,
+            status_code=status_code,
+            status_class=status_class,
+            error_type=error_type,
+            source=source,
+            method=method,
+            min_response_time_ms=min_response_time_ms,
             start_time=start_time,
             end_time=end_time,
             sort_by=sort_by,
             sort_order=sort_order,
             limit=limit,
             offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "service": "ecommerce-aiops",
+        **result,
+    }
+
+
+@app.get("/aiops/logs/summary", tags=["AIOps"])
+async def aiops_log_summary(
+    service: Optional[str] = Query(default=None, max_length=64),
+    severity: Optional[str] = Query(default=None),
+    severities: Optional[list[str]] = Query(default=None),
+    start_time: Optional[str] = Query(default=None, max_length=64),
+    end_time: Optional[str] = Query(default=None, max_length=64),
+    service_limit: int = Query(
+        default=DEFAULT_SUMMARY_SERVICES_LIMIT,
+        ge=1,
+        le=MAX_SUMMARY_SERVICES_LIMIT,
+    ),
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
+):
+    """
+    Aggregate bounded log monitoring statistics (totals, severity breakdown,
+    HTTP 4xx/5xx counts, and top active services) with `memory_fallback` parity.
+    """
+    try:
+        result = await asyncio.to_thread(
+            get_log_summary,
+            service=service,
+            severity=severity,
+            severities=severities,
+            start_time=start_time,
+            end_time=end_time,
+            service_limit=service_limit,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1016,9 +1127,14 @@ async def debug_test_latency(
     ),
 ):
 
-    # Require explicit development configuration.
+    # Require explicit normalized development configuration; fail closed otherwise.
 
-    if os.getenv("APP_ENV") != "development":
+    try:
+        app_env = load_app_env()
+    except AuthConfigurationError:
+        app_env = ""
+
+    if app_env != "development":
 
         raise HTTPException(
             status_code=404,

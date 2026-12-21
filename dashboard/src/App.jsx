@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Sidebar from './components/Sidebar'
 import OverviewPage from './pages/OverviewPage'
 import AnomalyMonitorPage from './pages/AnomalyMonitorPage'
@@ -6,13 +6,32 @@ import IncidentsPage from './pages/IncidentsPage'
 import ExplainabilityPage from './pages/ExplainabilityPage'
 import LogExplorerPage from './pages/LogExplorerPage'
 import SystemHealthPage from './pages/SystemHealthPage'
+import AdminUsersPage from './pages/AdminUsersPage'
 import LoginPage from './pages/LoginPage'
-import { AUTH_STATES, useAuth } from './context/AuthContext'
+import ChangePasswordModal from './components/ChangePasswordModal'
+import { AUTH_STATES, DASHBOARD_ROLES, useAuth } from './context/AuthContext'
 import { useDashboardData } from './hooks/useDashboardData'
 
 function AuthenticatedDashboard() {
+  const { isAuthenticated, isAuthDisabled, isAdmin, role } = useAuth()
   const [activePage, setActivePage] = useState('overview')
   const [selectedIncident, setSelectedIncident] = useState(null)
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false)
+
+  const canChangePassword =
+    isAuthenticated && !isAuthDisabled && DASHBOARD_ROLES.includes(role)
+
+  useEffect(() => {
+    if (!canChangePassword && changePasswordOpen) {
+      setChangePasswordOpen(false)
+    }
+  }, [canChangePassword, changePasswordOpen])
+
+  useEffect(() => {
+    if (activePage === 'admin' && !isAdmin) {
+      setActivePage('overview')
+    }
+  }, [activePage, isAdmin])
 
   const dashboardData = useDashboardData()
 
@@ -41,10 +60,26 @@ function AuthenticatedDashboard() {
         return <LogExplorerPage />
       case 'health':
         return <SystemHealthPage data={dashboardData} />
+      case 'admin':
+        return isAdmin ? (
+          <AdminUsersPage />
+        ) : (
+          <OverviewPage data={dashboardData} onNavigate={handleNavigate} />
+        )
       default:
         return <OverviewPage data={dashboardData} onNavigate={handleNavigate} />
     }
   }
+
+  const handleOpenChangePassword = useCallback(() => {
+    if (canChangePassword) {
+      setChangePasswordOpen(true)
+    }
+  }, [canChangePassword])
+
+  const handleCloseChangePassword = useCallback(() => {
+    setChangePasswordOpen(false)
+  }, [])
 
   return (
     <div className="app-layout">
@@ -52,10 +87,14 @@ function AuthenticatedDashboard() {
         activePage={activePage}
         onNavigate={handleNavigate}
         backendOnline={backendOnline}
+        onOpenChangePassword={canChangePassword ? handleOpenChangePassword : undefined}
       />
       <main className="main-content">
         {renderPage()}
       </main>
+      {canChangePassword && changePasswordOpen && (
+        <ChangePasswordModal isOpen onClose={handleCloseChangePassword} />
+      )}
     </div>
   )
 }

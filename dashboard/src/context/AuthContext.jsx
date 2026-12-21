@@ -498,6 +498,20 @@ export function AuthProvider({ children }) {
     }
   }, [abortBootstrap, clearExpiryTimer, clearLocalSession])
 
+  const completeSessionInvalidation = useCallback(
+    (message = 'Your password was updated. Please sign in with your new password.') => {
+      abortBootstrap()
+      sessionOpIdRef.current += 1
+      isLoggingOutRef.current = false
+      const safeMessage =
+        typeof message === 'string' && message.trim()
+          ? message.trim()
+          : 'Your session has ended. Please sign in again.'
+      clearLocalSession(AUTH_STATES.UNAUTHENTICATED, safeMessage)
+    },
+    [abortBootstrap, clearLocalSession]
+  )
+
   const retryBootstrap = useCallback(() => {
     if (!mountedRef.current) return Promise.resolve()
     return runBootstrap()
@@ -508,6 +522,7 @@ export function AuthProvider({ children }) {
   const isAuthDisabled = status === AUTH_STATES.AUTH_DISABLED
   const isInitializing = status === AUTH_STATES.INITIALIZING
   const isError = status === AUTH_STATES.ERROR
+  const isAdmin = isAuthenticated && role === 'ADMIN'
   const canManageIncidents =
     isAuthDisabled || (isAuthenticated && (role === 'ADMIN' || role === 'ANALYST'))
   const canRefreshCorrelations =
@@ -522,11 +537,13 @@ export function AuthProvider({ children }) {
       isAuthDisabled,
       isInitializing,
       isError,
+      isAdmin,
       error,
       canManageIncidents,
       canRefreshCorrelations,
       login,
       logout,
+      completeSessionInvalidation,
       retryBootstrap,
     }),
     [
@@ -537,11 +554,13 @@ export function AuthProvider({ children }) {
       isAuthDisabled,
       isInitializing,
       isError,
+      isAdmin,
       error,
       canManageIncidents,
       canRefreshCorrelations,
       login,
       logout,
+      completeSessionInvalidation,
       retryBootstrap,
     ]
   )
