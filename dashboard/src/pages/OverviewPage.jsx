@@ -2,15 +2,30 @@ import StatusCard from '../components/StatusCard'
 import RefreshBar from '../components/RefreshBar'
 
 export default function OverviewPage({ data, onNavigate }) {
-  const { health, dbHealth, aiopsStatus, incidents,
-          healthError, dbError, aiopsError, incidentsError,
+  const { health, dbHealth, aiopsStatus, incidents, pipelineStatus, incidentSummary,
+          healthError, dbError, aiopsError, incidentsError, pipelineError,
           loading, lastRefreshed, refreshPaused, refreshCount,
           manualRefresh, togglePause } = data
 
   const latestResult  = aiopsStatus?.latest_detection_result
   const incidentList  = incidents?.incidents ?? []
-  const incidentCount = incidents?.incident_count ?? 0
+  const hasSummaryTotal = typeof incidentSummary?.total_incidents === 'number'
+  const incidentCount = hasSummaryTotal
+    ? incidentSummary.total_incidents
+    : (incidents?.total_count ?? incidents?.incident_count ?? 0)
+  const openIncidentCount =
+    typeof incidentSummary?.status_counts?.Open === 'number'
+      ? incidentSummary.status_counts.Open
+      : null
   const isDetectorReady = aiopsStatus?.detector_ready === true
+  const pipelineWorker = pipelineStatus?.worker ?? null
+  const pipelineQueueAvailable =
+    pipelineStatus?.storage_available === true &&
+    pipelineStatus?.queue_counts !== null &&
+    typeof pipelineStatus?.queue_counts === 'object'
+  const pipelinePending = pipelineQueueAvailable
+    ? pipelineStatus.queue_counts.pending
+    : '—'
 
   return (
     <div className="page-container">
@@ -69,6 +84,39 @@ export default function OverviewPage({ data, onNavigate }) {
         />
       </div>
 
+      {/* Concise Log-to-LSTM Pipeline Indicator */}
+      <div className="card mb-lg" style={{ padding: 'var(--spacing-md) var(--spacing-lg)' }}>
+        <div className="flex-between" style={{ flexWrap: 'wrap', gap: 'var(--spacing-sm)' }}>
+          <div className="flex-center gap-md" style={{ flexWrap: 'wrap' }}>
+            <span className="card-title" style={{ marginBottom: 0 }}>Log Pipeline</span>
+            {pipelineError ? (
+              <span className="badge badge-danger">Unavailable: {pipelineError}</span>
+            ) : !pipelineStatus ? (
+              <span className="badge badge-muted">Checking…</span>
+            ) : (
+              <>
+                <span className={`badge ${pipelineWorker?.running ? 'badge-success' : 'badge-warning'}`}>
+                  Worker: {pipelineWorker?.running ? 'Running' : 'Stopped'}
+                </span>
+                <span className="badge badge-info text-mono">
+                  Pending: {pipelinePending}
+                </span>
+                <span className={`badge ${pipelineStatus.storage_available ? 'badge-muted' : 'badge-warning'}`}>
+                  Storage: {pipelineStatus.storage_mode || 'unavailable'}
+                </span>
+              </>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => onNavigate('health')}
+          >
+            Pipeline Health →
+          </button>
+        </div>
+      </div>
+
       {/* Anomaly Snapshot */}
       <div className="section-title">Latest Anomaly Decision</div>
       {latestResult ? (
@@ -116,10 +164,15 @@ export default function OverviewPage({ data, onNavigate }) {
                 }}
                 onClick={() => onNavigate('incidents')}
                 title="Click to view incident history"
-                aria-label={`View incident history (${incidentCount} recorded)`}
+                aria-label={`View incident history (${incidentCount} total${openIncidentCount !== null ? `, ${openIncidentCount} open` : ''})`}
               >
                 {incidentCount}
               </button>
+              {openIncidentCount !== null && (
+                <div style={{ marginTop: 4, fontSize: '0.74rem', color: 'var(--color-text-muted)' }}>
+                  Open: <strong style={{ color: openIncidentCount > 0 ? 'var(--color-warning)' : 'var(--color-success)' }}>{openIncidentCount}</strong>
+                </div>
+              )}
             </div>
           </div>
 
@@ -209,10 +262,10 @@ export default function OverviewPage({ data, onNavigate }) {
               </tbody>
             </table>
           </div>
-          {incidentList.length > 5 && (
+          {(incidentList.length > 5 || incidentCount > incidentList.length) && (
             <div style={{ textAlign: 'right', marginTop: 'var(--spacing-sm)' }}>
               <button className="btn btn-ghost btn-sm" onClick={() => onNavigate('incidents')}>
-                Show all {incidentList.length} incidents →
+                Show all {incidentCount} incidents →
               </button>
             </div>
           )}

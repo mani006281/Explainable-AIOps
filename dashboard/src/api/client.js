@@ -42,6 +42,17 @@ const INCIDENT_QUERY_KEYS = [
   'offset',
   'status',
   'severity',
+  'start_time',
+  'end_time',
+  'q',
+]
+
+const INCIDENT_SUMMARY_QUERY_KEYS = [
+  'status',
+  'severity',
+  'start_time',
+  'end_time',
+  'q',
 ]
 
 const INCIDENT_LOG_QUERY_KEYS = [
@@ -74,6 +85,11 @@ const ADMIN_AUDIT_QUERY_KEYS = [
   'actor_id',
 ]
 
+const MAX_INCIDENT_QUERY_LIMIT = 100
+const MAX_INCIDENT_QUERY_OFFSET = 10000
+const MAX_TRIAGE_SUMMARY_LENGTH = 2000
+const MAX_RESPONSE_ACTION_LENGTH = 2000
+const MAX_OPERATOR_NOTE_LENGTH = 500
 const MAX_INCIDENT_DESCRIPTION_LENGTH = 500
 const MAX_ADMIN_LIST_LIMIT = 500
 const MAX_ADMIN_LIST_OFFSET = 10000
@@ -607,19 +623,69 @@ export async function fetchAiopsStatus(options = {}) {
   return readJsonOrThrow(res)
 }
 
+export async function fetchPipelineStatus(options = {}) {
+  const res = await fetchWithTimeout(
+    `${BASE_URL}/aiops/pipeline/status`,
+    buildRequestOptions(options)
+  )
+  return readJsonOrThrow(res)
+}
+
+function normalizeIncidentPaginationParams(params = {}) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return {}
+  }
+  const normalized = { ...params }
+  if (normalized.limit !== undefined && normalized.limit !== null) {
+    if (
+      typeof normalized.limit !== 'number' ||
+      !Number.isInteger(normalized.limit) ||
+      normalized.limit < 1 ||
+      normalized.limit > MAX_INCIDENT_QUERY_LIMIT
+    ) {
+      throw new Error(`limit must be an integer between 1 and ${MAX_INCIDENT_QUERY_LIMIT}`)
+    }
+  }
+  if (normalized.offset !== undefined && normalized.offset !== null) {
+    if (
+      typeof normalized.offset !== 'number' ||
+      !Number.isInteger(normalized.offset) ||
+      normalized.offset < 0 ||
+      normalized.offset > MAX_INCIDENT_QUERY_OFFSET
+    ) {
+      throw new Error(`offset must be an integer between 0 and ${MAX_INCIDENT_QUERY_OFFSET}`)
+    }
+  }
+  return normalized
+}
+
 export async function fetchIncidents(limitOrParams = 100, options = {}) {
-  let params
+  let rawParams
   if (typeof limitOrParams === 'number') {
-    params = Number.isFinite(limitOrParams) ? { limit: limitOrParams } : {}
+    rawParams = Number.isFinite(limitOrParams) ? { limit: limitOrParams } : {}
   } else if (limitOrParams && typeof limitOrParams === 'object' && !Array.isArray(limitOrParams)) {
-    params = limitOrParams
+    rawParams = limitOrParams
   } else {
-    params = {}
+    rawParams = {}
   }
 
+  const params = normalizeIncidentPaginationParams(rawParams)
   const searchParams = buildSearchParams(params, INCIDENT_QUERY_KEYS)
   const query = searchParams.toString()
   const url = query ? `${BASE_URL}/aiops/incidents?${query}` : `${BASE_URL}/aiops/incidents`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function fetchIncidentSummary(params = {}, options = {}) {
+  const safeParams =
+    params && typeof params === 'object' && !Array.isArray(params) ? params : {}
+  const searchParams = buildSearchParams(safeParams, INCIDENT_SUMMARY_QUERY_KEYS)
+  const query = searchParams.toString()
+  const url = query
+    ? `${BASE_URL}/aiops/incidents/summary?${query}`
+    : `${BASE_URL}/aiops/incidents/summary`
 
   const res = await fetchWithTimeout(url, buildRequestOptions(options))
   return readJsonOrThrow(res)
@@ -632,6 +698,89 @@ export async function fetchIncidentDetail(incidentId, options = {}) {
 
   const res = await fetchWithTimeout(url, buildRequestOptions(options))
   return readJsonOrThrow(res)
+}
+
+export async function updateIncidentTriage(incidentId, payload = {}, options = {}) {
+  const cleanedId = normalizeIncidentId(incidentId)
+  const encodedId = encodeURIComponent(cleanedId)
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Triage update payload must be an object.')
+  }
+
+  const hasRca =
+    Object.prototype.hasOwnProperty.call(payload, 'rca_summary') &&
+    payload.rca_summary !== undefined
+  const hasAction =
+    Object.prototype.hasOwnProperty.call(payload, 'response_action') &&
+    payload.response_action !== undefined
+
+  if (!hasRca && !hasAction) {
+    throw new Error("At least one of 'rca_summary' or 'response_action' must be provided.")
+  }
+
+  const requestBody = {}
+
+  if (hasRca) {
+    if (payload.rca_summary === null) {
+      requestBody.rca_summary = null
+    } else if (typeof payload.rca_summary !== 'string') {
+      throw new Error('rca_summary must be a string or null.')
+    } else {
+      if (payload.rca_summary.includes('\0')) {
+        throw new Error('rca_summary must not contain NUL bytes.')
+      }
+      const trimmed = payload.rca_summary.trim()
+      if (trimmed.length > MAX_TRIAGE_SUMMARY_LENGTH) {
+        throw new Error(`rca_summary must not exceed ${MAX_TRIAGE_SUMMARY_LENGTH} characters.`)
+      }
+      requestBody.rca_summary = trimmed
+    }
+  }
+
+  if (hasAction) {
+    if (payload.response_action === null) {
+      requestBody.response_action = null
+    } else if (typeof payload.response_action !== 'string') {
+      throw new Error('response_action must be a string or null.')
+    } else {
+      if (payload.response_action.includes('\0')) {
+        throw new Error('response_action must not contain NUL bytes.')
+      }
+      const trimmed = payload.response_action.trim()
+      if (trimmed.length > MAX_RESPONSE_ACTION_LENGTH) {
+        throw new Error(
+          `response_action must not exceed ${MAX_RESPONSE_ACTION_LENGTH} characters.`
+        )
+      }
+      requestBody.response_action = trimmed
+    }
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(payload, 'operator_note') &&
+    payload.operator_note !== undefined &&
+    payload.operator_note !== null
+  ) {
+    if (typeof payload.operator_note !== 'string') {
+      throw new Error('operator_note must be a string or null.')
+    }
+    if (payload.operator_note.includes('\0')) {
+      throw new Error('operator_note must not contain NUL bytes.')
+    }
+    const trimmedNote = payload.operator_note.trim()
+    if (trimmedNote) {
+      if (trimmedNote.length > MAX_OPERATOR_NOTE_LENGTH) {
+        throw new Error(
+          `operator_note must not exceed ${MAX_OPERATOR_NOTE_LENGTH} characters.`
+        )
+      }
+      requestBody.operator_note = trimmedNote
+    }
+  }
+
+  const url = `${BASE_URL}/aiops/incidents/${encodedId}/triage`
+  return sendJsonRequest(url, 'PATCH', requestBody, options)
 }
 
 export async function updateIncidentStatus(incidentId, payload = {}, options = {}) {

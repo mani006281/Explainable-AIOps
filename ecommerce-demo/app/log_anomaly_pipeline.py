@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 
-from sqlalchemy import and_, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
@@ -2193,3 +2193,177 @@ def notify_pipeline_worker() -> bool:
 def get_pipeline_worker_status() -> dict[str, Any]:
     """Return sanitized diagnostic state for the log anomaly pipeline worker."""
     return _pipeline_worker.status()
+
+
+def get_pipeline_status_snapshot() -> dict[str, Any]:
+    """
+    Return a strictly read-only, JSON-serializable snapshot of background pipeline
+    worker health, checkpoint activation status, and persisted queue counts.
+
+    Counting semantics (`queue_counts`):
+    - `unclaimed_logs`: rows in `aiops_logs` with NO `aiops_log_inference_state`
+      row (`LEFT OUTER JOIN ... WHERE state.id IS NULL`) ingested at/after the
+      active checkpoint `activated_at_utc` (`0` if no checkpoint row exists).
+    - `processing`: `aiops_log_inference_state` rows with `status == "processing"`.
+    - `reprocess_queued`: `aiops_log_inference_state` rows eligible for
+      re-evaluation (`reprocess_requested IS TRUE`, `status IN ("completed",
+      "insufficient_window")`, and `reprocess_count < max_window_reevaluations`).
+    - `pending`: `unclaimed_logs + processing + reprocess_queued` (mutually
+      exclusive sets; avoids double-counting).
+    - `inference_recorded`: rows in `status == "inference_recorded"`.
+    - `completed`: rows in `status == "completed"`.
+    - `failed`: retryable failure rows (`status == "failed"`).
+    - `failed_permanent`: terminal failure rows (`status == "failed_permanent"`).
+    - `skipped`: rows in `status == "skipped"`.
+    - `insufficient_window`: rows in `status == "insufficient_window"`.
+    - `correlation_pending`: rows with `status == "completed"`,
+      `correlation_status == "pending"`, and `incident_id IS NOT NULL`.
+
+    Safety guarantees:
+    - Releases worker locks before performing any database I/O.
+    - Never calls `_ensure_checkpoint_in_session()`, `_ensure_pipeline_ready()`,
+      `init_pipeline_store()`, `notify()`, `start()`, `stop()`, or `process_pending_logs()`.
+    - On uninitialized stores or `SQLAlchemyError`, preserves worker status and
+      returns `storage_available=False`, `storage_mode="unavailable"`,
+      `queue_counts=None` without exposing raw database errors or secrets.
+    """
+    cfg = _load_pipeline_config_safe()
+    worker_status = get_pipeline_worker_status()
+
+    with _db_lock:
+        tables_ready = _tables_initialized
+        dialect_name = str(_active_engine.dialect.name)
+
+    unavailable_checkpoint = {
+        "active": False,
+        "pipeline_name": PIPELINE_NAME,
+        "activated_at_utc": None,
+    }
+
+    if not tables_ready:
+        return {
+            "service": "ecommerce-aiops",
+            "pipeline_name": PIPELINE_NAME,
+            "config_valid": cfg is not None,
+            "storage_available": False,
+            "storage_mode": "unavailable",
+            "checkpoint": unavailable_checkpoint,
+            "worker": worker_status,
+            "queue_counts": None,
+        }
+
+    max_reevals = (
+        cfg.max_window_reevaluations
+        if cfg is not None
+        else DEFAULT_MAX_WINDOW_REEVALUATIONS
+    )
+
+    try:
+        with _SessionLocal() as session:
+            cp_row = session.execute(
+                select(AiopsLogPipelineCheckpoint).where(
+                    AiopsLogPipelineCheckpoint.pipeline_name == PIPELINE_NAME
+                )
+            ).scalar_one_or_none()
+
+            if cp_row is not None:
+                activated_dt = _normalize_utc_dt(cp_row.activated_at_utc)
+                checkpoint_info = {
+                    "active": True,
+                    "pipeline_name": PIPELINE_NAME,
+                    "activated_at_utc": activated_dt.isoformat(),
+                }
+                unclaimed_logs = int(
+                    session.execute(
+                        select(func.count(AiopsLog.id))
+                        .select_from(AiopsLog)
+                        .outerjoin(
+                            AiopsLogInferenceState,
+                            AiopsLog.log_id == AiopsLogInferenceState.log_id,
+                        )
+                        .where(
+                            AiopsLogInferenceState.id.is_(None),
+                            AiopsLog.ingested_at >= activated_dt,
+                        )
+                    ).scalar_one()
+                )
+            else:
+                checkpoint_info = unavailable_checkpoint
+                unclaimed_logs = 0
+
+            status_rows = session.execute(
+                select(
+                    AiopsLogInferenceState.status,
+                    func.count(AiopsLogInferenceState.id),
+                ).group_by(AiopsLogInferenceState.status)
+            ).all()
+            status_map: dict[str, int] = {
+                str(st): int(cnt) for st, cnt in status_rows if st is not None
+            }
+
+            reprocess_queued = int(
+                session.execute(
+                    select(func.count(AiopsLogInferenceState.id)).where(
+                        AiopsLogInferenceState.reprocess_requested.is_(True),
+                        AiopsLogInferenceState.status.in_(
+                            ("completed", "insufficient_window")
+                        ),
+                        AiopsLogInferenceState.reprocess_count < max_reevals,
+                    )
+                ).scalar_one()
+            )
+
+            correlation_pending = int(
+                session.execute(
+                    select(func.count(AiopsLogInferenceState.id)).where(
+                        AiopsLogInferenceState.status == "completed",
+                        AiopsLogInferenceState.correlation_status == "pending",
+                        AiopsLogInferenceState.incident_id.is_not(None),
+                    )
+                ).scalar_one()
+            )
+
+        processing = status_map.get("processing", 0)
+        queue_counts = {
+            "pending": unclaimed_logs + processing + reprocess_queued,
+            "unclaimed_logs": unclaimed_logs,
+            "processing": processing,
+            "reprocess_queued": reprocess_queued,
+            "inference_recorded": status_map.get("inference_recorded", 0),
+            "completed": status_map.get("completed", 0),
+            "failed": status_map.get("failed", 0),
+            "failed_permanent": status_map.get("failed_permanent", 0),
+            "skipped": status_map.get("skipped", 0),
+            "insufficient_window": status_map.get("insufficient_window", 0),
+            "correlation_pending": correlation_pending,
+        }
+
+        return {
+            "service": "ecommerce-aiops",
+            "pipeline_name": PIPELINE_NAME,
+            "config_valid": cfg is not None,
+            "storage_available": True,
+            "storage_mode": dialect_name,
+            "checkpoint": checkpoint_info,
+            "worker": worker_status,
+            "queue_counts": queue_counts,
+        }
+
+    except SQLAlchemyError as exc:
+        logger.warning(
+            "AIOps: Pipeline status snapshot query failed; reporting storage unavailable",
+            extra={
+                "event": "log_pipeline_status_db_error",
+                "context": {"error_type": type(exc).__name__},
+            },
+        )
+        return {
+            "service": "ecommerce-aiops",
+            "pipeline_name": PIPELINE_NAME,
+            "config_valid": cfg is not None,
+            "storage_available": False,
+            "storage_mode": "unavailable",
+            "checkpoint": unavailable_checkpoint,
+            "worker": worker_status,
+            "queue_counts": None,
+        }

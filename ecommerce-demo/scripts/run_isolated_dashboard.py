@@ -27,11 +27,23 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 ECOMMERCE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = ECOMMERCE_ROOT.parent
+
+CROSS_SERVICE_TRACE_REQUEST_ID = "req-qa-seed-0001"
+CROSS_SERVICE_TRACE_EVENTS: tuple[str, ...] = (
+    "gateway_request_forwarded",
+    "payment_downstream_timeout",
+)
+EXPECTED_CROSS_SERVICE_TRACE_SERVICES: tuple[str, ...] = (
+    "auth-gateway",
+    "orders-service",
+    "payments-service",
+)
 
 
 def _configure_isolated_environment() -> None:
@@ -81,6 +93,7 @@ if str(ECOMMERCE_ROOT) not in sys.path:
 import uvicorn
 from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
 import app.auth as auth
@@ -257,7 +270,176 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "demo logs (202 total) before starting Uvicorn."
         ),
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--include-cross-service-trace",
+        action="store_true",
+        default=False,
+        help=(
+            "Requires --include-demo-logs. After verifying the 202-log baseline, "
+            "idempotently seed 2 additional logs sharing req-qa-seed-0001 across "
+            "auth-gateway and payments-service (204 total across 3 services)."
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.include_cross_service_trace and not args.include_demo_logs:
+        parser.error(
+            "--include-cross-service-trace requires --include-demo-logs so the "
+            "202-log baseline and req-qa-seed-0001 incident exist first."
+        )
+    return args
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def build_cross_service_trace_entries(anchor_ts: datetime) -> list[dict[str, Any]]:
+    """
+    Build two deterministic cross-service trace logs sharing `req-qa-seed-0001`
+    outside the incident's +-30s endpoint window and on distinct services/paths.
+    """
+    utc_anchor = _normalize_utc(anchor_ts)
+    return [
+        {
+            "timestamp_utc": (utc_anchor - timedelta(seconds=90)).isoformat(),
+            "service": "auth-gateway",
+            "source": "cloud_api",
+            "severity": "INFO",
+            "event": "gateway_request_forwarded",
+            "request_id": CROSS_SERVICE_TRACE_REQUEST_ID,
+            "method": "POST",
+            "path": "/gateway/checkout",
+            "status_code": 200,
+            "response_time_ms": 24.6,
+            "message": "Upstream gateway validated operator session and forwarded checkout request",
+            "context": {
+                "demo_dataset": "cross_service_trace_v1",
+                "hop": "upstream_gateway",
+            },
+        },
+        {
+            "timestamp_utc": (utc_anchor + timedelta(seconds=45)).isoformat(),
+            "service": "payments-service",
+            "source": "cloud_api",
+            "severity": "ERROR",
+            "event": "payment_downstream_timeout",
+            "request_id": CROSS_SERVICE_TRACE_REQUEST_ID,
+            "method": "POST",
+            "path": "/payments/",
+            "status_code": 502,
+            "response_time_ms": 1840.5,
+            "error_type": "GatewayError",
+            "message": "Downstream payment authorization failed with 502 Bad Gateway after order timeout",
+            "context": {
+                "demo_dataset": "cross_service_trace_v1",
+                "hop": "downstream_payment",
+            },
+        },
+    ]
+
+
+def _seed_cross_service_trace_dataset(sqlite_engine: Engine) -> dict[str, Any]:
+    """
+    Opt-in idempotent seeding after the 202-log baseline verification:
+    inserts 2 cross-service trace logs for `req-qa-seed-0001` into isolated SQLite.
+    """
+    if sqlite_engine.dialect.name != "sqlite":
+        raise RuntimeError(f"Expected sqlite dialect, got {sqlite_engine.dialect.name!r}")
+
+    with log_ingestion._db_lock:
+        if log_ingestion._active_engine is not sqlite_engine:
+            raise RuntimeError("log_ingestion is not bound to the isolated sqlite_engine.")
+        if log_ingestion._active_engine is app_db.engine:
+            raise RuntimeError("Refusing to seed when log_ingestion points to default_engine.")
+
+    with sqlite_engine.connect() as conn:
+        anchor_ts = conn.execute(
+            select(AiopsIncident.timestamp_utc)
+            .order_by(AiopsIncident.id.asc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if anchor_ts is None:
+            raise RuntimeError(
+                "Cross-service trace seeding requires the baseline QA incident to exist first."
+            )
+
+        existing_events = set(
+            conn.execute(
+                select(AiopsLog.event).where(
+                    AiopsLog.request_id == CROSS_SERVICE_TRACE_REQUEST_ID,
+                    AiopsLog.event.in_(CROSS_SERVICE_TRACE_EVENTS),
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    candidates = build_cross_service_trace_entries(anchor_ts)
+    missing_entries = [
+        entry for entry in candidates if entry["event"] not in existing_events
+    ]
+    already_present = len(candidates) - len(missing_entries)
+    inserted = 0
+
+    if missing_entries:
+        batch_res = log_ingestion.ingest_log_batch(missing_entries)
+        if (
+            batch_res.get("persisted") != len(missing_entries)
+            or batch_res.get("failed", 0) != 0
+            or batch_res.get("storage_backend") != "sqlite"
+        ):
+            raise RuntimeError(
+                "Cross-service trace persistence verification failed: "
+                f"persisted={batch_res.get('persisted')!r}, "
+                f"failed={batch_res.get('failed')!r}, "
+                f"storage_backend={batch_res.get('storage_backend')!r}"
+            )
+        inserted = int(batch_res["persisted"])
+
+    with sessionmaker(bind=sqlite_engine, expire_on_commit=False)() as session:
+        total_logs = len(session.execute(select(AiopsLog.log_id)).scalars().all())
+        shared_rows = session.execute(
+            select(AiopsLog)
+            .where(AiopsLog.request_id == CROSS_SERVICE_TRACE_REQUEST_ID)
+            .order_by(AiopsLog.timestamp_utc.asc(), AiopsLog.id.asc())
+        ).scalars().all()
+
+    if total_logs != 204:
+        raise RuntimeError(
+            f"Cross-service trace mode expected 204 total logs (202 baseline + 2 trace), found {total_logs}."
+        )
+    if len(shared_rows) != 3:
+        raise RuntimeError(
+            f"Expected exactly 3 logs for {CROSS_SERVICE_TRACE_REQUEST_ID}, found {len(shared_rows)}."
+        )
+
+    services_found = sorted({str(row.service) for row in shared_rows})
+    if services_found != sorted(EXPECTED_CROSS_SERVICE_TRACE_SERVICES):
+        raise RuntimeError(
+            f"Expected services {list(EXPECTED_CROSS_SERVICE_TRACE_SERVICES)}, got {services_found}."
+        )
+
+    events_found = {str(row.event) for row in shared_rows}
+    missing_trace_events = [
+        ev for ev in CROSS_SERVICE_TRACE_EVENTS if ev not in events_found
+    ]
+    if missing_trace_events:
+        raise RuntimeError(
+            f"Missing cross-service trace event marker(s): {missing_trace_events}."
+        )
+
+    # Ensure pre-seeded logs precede lifespan AiopsLogPipelineCheckpoint.activated_at_utc.
+    time.sleep(0.02)
+    return {
+        "inserted": inserted,
+        "already_present": already_present,
+        "total_logs": total_logs,
+        "shared_request_id": CROSS_SERVICE_TRACE_REQUEST_ID,
+        "shared_log_count": len(shared_rows),
+        "services": services_found,
+    }
 
 
 def _seed_demo_mode_dataset(db_path: Path, sqlite_engine: Engine) -> dict[str, int]:
@@ -340,8 +522,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         operators = _seed_temporary_operators()
         demo_summary: Optional[dict[str, int]] = None
+        cross_service_summary: Optional[dict[str, Any]] = None
         if args.include_demo_logs:
             demo_summary = _seed_demo_mode_dataset(db_path, sqlite_engine)
+            if args.include_cross_service_trace:
+                cross_service_summary = _seed_cross_service_trace_dataset(sqlite_engine)
 
         print("=" * 72)
         print("EXPLAINABLE-AIOPS ISOLATED DASHBOARD TEST RUNNER")
@@ -353,12 +538,27 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("PostgreSQL Guard   : Active (default_engine blocked fail-closed)")
         print("INGESTOR Keys      : None created")
         if demo_summary is not None:
-            print("Startup Mode       : Demo Mode (--include-demo-logs)")
-            print(
-                f"Seeded Logs        : {demo_summary['total_logs']} total "
-                f"({demo_summary['qa_logs']} QA + {demo_summary['demo_logs']} demo: "
-                "100 INFO, 50 WARNING, 30 ERROR, 20 CRITICAL)"
-            )
+            if cross_service_summary is not None:
+                print(
+                    "Startup Mode       : Demo Mode + Cross-Service Trace "
+                    "(--include-demo-logs --include-cross-service-trace)"
+                )
+                print(
+                    f"Seeded Logs        : {cross_service_summary['total_logs']} total "
+                    f"({demo_summary['qa_logs']} QA + {demo_summary['demo_logs']} demo + 2 trace)"
+                )
+                print(
+                    f"Cross-Service Trace: {cross_service_summary['shared_request_id']} -> "
+                    f"{', '.join(cross_service_summary['services'])} "
+                    f"({cross_service_summary['shared_log_count']} logs)"
+                )
+            else:
+                print("Startup Mode       : Demo Mode (--include-demo-logs)")
+                print(
+                    f"Seeded Logs        : {demo_summary['total_logs']} total "
+                    f"({demo_summary['qa_logs']} QA + {demo_summary['demo_logs']} demo: "
+                    "100 INFO, 50 WARNING, 30 ERROR, 20 CRITICAL)"
+                )
             print(f"Seeded Incidents   : {demo_summary['incidents']} (from QA baseline)")
         else:
             print("Startup Mode       : Standard QA Mode (no demo logs auto-seeded)")

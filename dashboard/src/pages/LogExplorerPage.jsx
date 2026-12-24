@@ -5,6 +5,9 @@ import RefreshBar from '../components/RefreshBar'
 const DEFAULT_LIMIT = 50
 const DEFAULT_MAX_OFFSET = 10000
 const DEFAULT_SUMMARY_SERVICE_LIMIT = 20
+const DEFAULT_PIVOT_WINDOW_SECONDS = 30
+const MAX_PIVOT_WINDOW_SECONDS = 3600
+const MAX_ENDPOINT_FILTER_LENGTH = 255
 
 const CANONICAL_SEVERITIES = Object.freeze([
   'DEBUG',
@@ -106,6 +109,170 @@ export function createInitialLogExplorerState() {
     },
     autoRefreshSeconds: 0,
     autoRefreshPaused: false,
+  }
+}
+
+export function isValidTraceRequestId(value) {
+  if (typeof value !== 'string') return false
+  const cleaned = value.trim()
+  return cleaned !== '' && REQUEST_ID_PATTERN.test(cleaned)
+}
+
+export function sanitizePivotEndpoint(value) {
+  if (typeof value !== 'string') return ''
+  const cleaned = value.split('?')[0].split('#')[0].trim()
+  if (!cleaned || cleaned.includes('\0')) return ''
+  return cleaned.slice(0, MAX_ENDPOINT_FILTER_LENGTH)
+}
+
+export function formatLocalDateTimeInput(value) {
+  let dateObj = null
+  if (value instanceof Date) {
+    dateObj = value
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed) {
+      const parsed = new Date(trimmed)
+      if (!Number.isNaN(parsed.getTime())) {
+        dateObj = parsed
+      }
+    }
+  } else if (typeof value === 'number' && Number.isFinite(value)) {
+    const parsed = new Date(value)
+    if (!Number.isNaN(parsed.getTime())) {
+      dateObj = parsed
+    }
+  }
+
+  if (!dateObj || Number.isNaN(dateObj.getTime())) {
+    return ''
+  }
+
+  const year = dateObj.getFullYear()
+  if (!Number.isFinite(year) || year < 0 || year > 9999) {
+    return ''
+  }
+
+  const pad2 = (n) => String(n).padStart(2, '0')
+  const yyyy = String(year).padStart(4, '0')
+  const mm = pad2(dateObj.getMonth() + 1)
+  const dd = pad2(dateObj.getDate())
+  const hh = pad2(dateObj.getHours())
+  const min = pad2(dateObj.getMinutes())
+  const ss = pad2(dateObj.getSeconds())
+  return `${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}`
+}
+
+function parseAnchorTimestampMs(rawTs) {
+  if (rawTs instanceof Date) {
+    return rawTs.getTime()
+  }
+  if (typeof rawTs === 'string') {
+    const trimmed = rawTs.trim()
+    if (!trimmed) return NaN
+    return Date.parse(trimmed)
+  }
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+    return rawTs
+  }
+  return NaN
+}
+
+export function createPivotLogExplorerState(pivot, prevState) {
+  const safePrev =
+    prevState && typeof prevState === 'object' && !Array.isArray(prevState)
+      ? prevState
+      : createInitialLogExplorerState()
+  const rawPivot =
+    pivot && typeof pivot === 'object' && !Array.isArray(pivot) ? pivot : {}
+
+  const validRequestId = isValidTraceRequestId(rawPivot.request_id)
+    ? rawPivot.request_id.trim()
+    : ''
+  const validEndpoint = sanitizePivotEndpoint(rawPivot.endpoint ?? rawPivot.path)
+
+  const prevLimit =
+    typeof safePrev?.appliedQuery?.limit === 'number' &&
+    PAGE_SIZE_OPTIONS.includes(safePrev.appliedQuery.limit)
+      ? safePrev.appliedQuery.limit
+      : DEFAULT_LIMIT
+  const prevNonce =
+    typeof safePrev?.appliedQuery?.nonce === 'number' &&
+    Number.isFinite(safePrev.appliedQuery.nonce)
+      ? safePrev.appliedQuery.nonce
+      : 0
+  const autoRefreshSeconds =
+    typeof safePrev?.autoRefreshSeconds === 'number' &&
+    Number.isFinite(safePrev.autoRefreshSeconds)
+      ? safePrev.autoRefreshSeconds
+      : 0
+  const autoRefreshPaused = Boolean(safePrev?.autoRefreshPaused)
+
+  let nextDraftFilters = {
+    ...INITIAL_DRAFT_FILTERS,
+    severities: [],
+  }
+  let nextSortOrder = 'desc'
+
+  if (validRequestId) {
+    nextDraftFilters = {
+      ...INITIAL_DRAFT_FILTERS,
+      severities: [],
+      request_id: validRequestId,
+    }
+    nextSortOrder = 'asc'
+  } else if (validEndpoint) {
+    let timePreset = ''
+    let startTime = ''
+    let endTime = ''
+
+    const anchorMs = parseAnchorTimestampMs(
+      rawPivot.timestamp_utc ?? rawPivot.timestamp
+    )
+    if (Number.isFinite(anchorMs)) {
+      const rawWindow = rawPivot.window_seconds ?? rawPivot.windowSeconds
+      const windowSec =
+        typeof rawWindow === 'number' &&
+        Number.isFinite(rawWindow) &&
+        rawWindow > 0
+          ? Math.min(rawWindow, MAX_PIVOT_WINDOW_SECONDS)
+          : DEFAULT_PIVOT_WINDOW_SECONDS
+      const windowMs = windowSec * 1000
+      const startDate = new Date(Math.floor((anchorMs - windowMs) / 1000) * 1000)
+      const endDate = new Date(Math.ceil((anchorMs + windowMs) / 1000) * 1000)
+      const formattedStart = formatLocalDateTimeInput(startDate)
+      const formattedEnd = formatLocalDateTimeInput(endDate)
+      if (formattedStart && formattedEnd) {
+        timePreset = 'custom'
+        startTime = formattedStart
+        endTime = formattedEnd
+      }
+    }
+
+    nextDraftFilters = {
+      ...INITIAL_DRAFT_FILTERS,
+      severities: [],
+      endpoint: validEndpoint,
+      timePreset,
+      start_time: startTime,
+      end_time: endTime,
+    }
+    nextSortOrder = 'asc'
+  }
+
+  return {
+    draftFilters: nextDraftFilters,
+    appliedQuery: {
+      ...nextDraftFilters,
+      severities: [],
+      sort_by: 'timestamp_utc',
+      sort_order: nextSortOrder,
+      limit: prevLimit,
+      offset: 0,
+      nonce: prevNonce + 1,
+    },
+    autoRefreshSeconds,
+    autoRefreshPaused,
   }
 }
 
@@ -428,6 +595,7 @@ export default function LogExplorerPage({ persistedState, onPersistedStateChange
       const gen = ++requestGenRef.current
 
       setLoading(true)
+      setValidationError(null)
       setLogsError(null)
       setSummaryError(null)
 

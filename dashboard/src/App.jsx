@@ -4,7 +4,10 @@ import OverviewPage from './pages/OverviewPage'
 import AnomalyMonitorPage from './pages/AnomalyMonitorPage'
 import IncidentsPage from './pages/IncidentsPage'
 import ExplainabilityPage from './pages/ExplainabilityPage'
-import LogExplorerPage, { createInitialLogExplorerState } from './pages/LogExplorerPage'
+import LogExplorerPage, {
+  createInitialLogExplorerState,
+  createPivotLogExplorerState,
+} from './pages/LogExplorerPage'
 import SystemHealthPage from './pages/SystemHealthPage'
 import AdminUsersPage from './pages/AdminUsersPage'
 import LoginPage from './pages/LoginPage'
@@ -43,6 +46,11 @@ function AuthenticatedDashboard() {
     setActivePage('explainability')
   }
 
+  const handlePivotToLogs = useCallback((pivot) => {
+    setLogExplorerState((prev) => createPivotLogExplorerState(pivot, prev))
+    setActivePage('logs')
+  }, [])
+
   const handleNavigate = (page) => {
     setActivePage(page)
   }
@@ -54,9 +62,21 @@ function AuthenticatedDashboard() {
       case 'anomaly':
         return <AnomalyMonitorPage data={dashboardData} />
       case 'incidents':
-        return <IncidentsPage data={dashboardData} onSelectIncident={handleSelectIncident} />
+        return (
+          <IncidentsPage
+            data={dashboardData}
+            onSelectIncident={handleSelectIncident}
+            onPivotToLogs={handlePivotToLogs}
+          />
+        )
       case 'explainability':
-        return <ExplainabilityPage data={dashboardData} preSelectedIncident={selectedIncident} />
+        return (
+          <ExplainabilityPage
+            data={dashboardData}
+            preSelectedIncident={selectedIncident}
+            onPivotToLogs={handlePivotToLogs}
+          />
+        )
       case 'logs':
         return (
           <LogExplorerPage

@@ -55,12 +55,20 @@ from app.incident_store import (
     InvalidIncidentIdError,
     InvalidIncidentStatusError,
     InvalidStatusTransitionError,
+    InvalidTriageUpdateError,
     MAX_INCIDENTS,
+    MAX_INCIDENT_QUERY_OFFSET,
+    MAX_INCIDENT_SEARCH_LENGTH,
+    MAX_OPERATOR_NOTE_LENGTH,
+    MAX_RESPONSE_ACTION_LENGTH,
+    MAX_TRIAGE_SUMMARY_LENGTH,
     get_incident_by_id,
+    get_incident_summary,
     init_incident_store,
-    query_incidents,
+    query_incidents_page,
     record_incident,
     update_incident_status,
+    update_incident_triage,
 )
 
 from app.log_ingestion import (
@@ -83,6 +91,7 @@ from app.log_ingestion import (
 )
 
 from app.log_anomaly_pipeline import (
+    get_pipeline_status_snapshot,
     get_pipeline_worker_status,
     init_pipeline_store,
     notify_pipeline_worker,
@@ -659,6 +668,21 @@ def aiops_status(
     }
 
 
+@app.get("/aiops/pipeline/status", tags=["AIOps"])
+async def aiops_pipeline_status(
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
+):
+    """
+    Read-only diagnostics endpoint exposing background log-to-LSTM pipeline
+    worker health, checkpoint activation state, and persisted queue counts.
+
+    Never starts, stops, or wakes the worker and never initializes DB tables.
+    """
+    return await asyncio.to_thread(get_pipeline_status_snapshot)
+
+
 # ---------------------------------------------------------
 # AIOps Incidents Endpoints
 # ---------------------------------------------------------
@@ -672,44 +696,106 @@ class IncidentStatusUpdate(BaseModel):
     )
 
 
+class IncidentTriageUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rca_summary: Optional[str] = Field(
+        default=None,
+        max_length=MAX_TRIAGE_SUMMARY_LENGTH,
+        description="Analyst root-cause analysis summary (null or empty clears; omit preserves)",
+    )
+    response_action: Optional[str] = Field(
+        default=None,
+        max_length=MAX_RESPONSE_ACTION_LENGTH,
+        description="Analyst mitigation/response action (null or empty clears; omit preserves)",
+    )
+    operator_note: Optional[str] = Field(
+        default=None,
+        max_length=MAX_OPERATOR_NOTE_LENGTH,
+        description="Optional operator audit note recorded in aiops_incident_events",
+    )
+
+    @model_validator(mode="after")
+    def _ensure_at_least_one_triage_field(self) -> "IncidentTriageUpdate":
+        if (
+            "rca_summary" not in self.model_fields_set
+            and "response_action" not in self.model_fields_set
+        ):
+            raise ValueError(
+                "At least one of 'rca_summary' or 'response_action' must be provided."
+            )
+        return self
+
+
 @app.get("/aiops/incidents", tags=["AIOps"])
 async def aiops_incidents(
     limit: int = Query(default=MAX_INCIDENTS, ge=1, le=MAX_INCIDENTS),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_INCIDENT_QUERY_OFFSET),
     status: Optional[str] = Query(default=None),
     severity: Optional[str] = Query(default=None),
+    start_time: Optional[str] = Query(default=None, max_length=64),
+    end_time: Optional[str] = Query(default=None, max_length=64),
+    q: Optional[str] = Query(default=None, max_length=MAX_INCIDENT_SEARCH_LENGTH),
     _principal: Optional[AuthenticatedPrincipal] = Depends(
         require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
     ),
 ):
     """
-    Retrieve persistent incident history from PostgreSQL (newest first),
-    with optional status/severity filtering and bounded pagination.
+    Retrieve persistent incident history (newest first) with optional status,
+    severity, time-window, and keyword filtering plus bounded pagination.
 
-    Preserves all response keys expected by the React dashboard.
+    Preserves all response keys expected by existing dashboard callers.
     """
     try:
-        incidents, total_count, storage_mode = await asyncio.to_thread(
-            query_incidents,
+        result = await asyncio.to_thread(
+            query_incidents_page,
             limit=limit,
             offset=offset,
             status=status,
             severity=severity,
+            start_time=start_time,
+            end_time=end_time,
+            q=q,
         )
     except (InvalidIncidentStatusError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IncidentDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return {
         "service": "ecommerce-aiops",
-        "incident_count": len(incidents),
-        "total_count": total_count,
-        "limit": limit,
-        "offset": offset,
-        "max_capacity": MAX_INCIDENTS,
-        "storage_mode": storage_mode,
-        "explanation_disclaimer": EXPLANATION_DISCLAIMER,
-        "incidents": incidents,
+        **result,
     }
+
+
+@app.get("/aiops/incidents/summary", tags=["AIOps"])
+async def aiops_incident_summary(
+    status: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+    start_time: Optional[str] = Query(default=None, max_length=64),
+    end_time: Optional[str] = Query(default=None, max_length=64),
+    q: Optional[str] = Query(default=None, max_length=MAX_INCIDENT_SEARCH_LENGTH),
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
+):
+    """
+    Read-only incident summary statistics aggregated by status, severity, and
+    triage completion with SQL and `memory_fallback` parity.
+    """
+    try:
+        return await asyncio.to_thread(
+            get_incident_summary,
+            status=status,
+            severity=severity,
+            start_time=start_time,
+            end_time=end_time,
+            q=q,
+        )
+    except (InvalidIncidentStatusError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IncidentDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/aiops/incidents/{incident_id}", tags=["AIOps"])
@@ -772,6 +858,49 @@ async def aiops_update_incident_status(
     return {
         "service": "ecommerce-aiops",
         "message": f"Incident {updated['incident_id']} updated to {updated['status']}",
+        "incident": updated,
+    }
+
+
+@app.patch("/aiops/incidents/{incident_id}/triage", tags=["AIOps"])
+async def aiops_update_incident_triage(
+    incident_id: str,
+    payload: IncidentTriageUpdate,
+    principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("ANALYST", "ADMIN")
+    ),
+):
+    """
+    Update persistent `rca_summary` and/or `response_action` triage notes using
+    omitted-vs-explicit-null partial update semantics without changing incident status.
+    """
+    triage_kwargs: dict[str, Any] = {
+        "operator_note": payload.operator_note,
+        "actor_id": principal.actor_id if principal is not None else None,
+        "actor_role": principal.role if principal is not None else None,
+    }
+    if "rca_summary" in payload.model_fields_set:
+        triage_kwargs["rca_summary"] = payload.rca_summary
+    if "response_action" in payload.model_fields_set:
+        triage_kwargs["response_action"] = payload.response_action
+
+    try:
+        updated = await asyncio.to_thread(
+            update_incident_triage,
+            incident_id,
+            **triage_kwargs,
+        )
+    except (InvalidIncidentIdError, InvalidTriageUpdateError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IncidentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IncidentDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    return {
+        "service": "ecommerce-aiops",
+        "message": f"Triage notes updated for incident {updated['incident_id']}",
+        "explanation_disclaimer": EXPLANATION_DISCLAIMER,
         "incident": updated,
     }
 

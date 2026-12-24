@@ -39,9 +39,9 @@ npm run preview
 |---|---|---|
 | Overview | `overview` | System health cards, latest anomaly decision, recent incidents |
 | Anomaly Monitor | `anomaly` | Real-time reconstruction error gauge, detector state |
-| Incident History | `incidents` | Filterable table of all recorded anomaly incidents |
-| Explainability | `explainability` | Per-feature reconstruction error charts, incident lifecycle controls (`ANALYST`/`ADMIN`), and correlated logs |
-| Log Explorer | `logs` | Search, filter, sort, and paginate persisted structured logs (`aiops_logs`) |
+| Incident History | `incidents` | Filterable table of all recorded anomaly incidents, with explainability and Log Explorer endpoint-trace pivots |
+| Explainability | `explainability` | Per-feature reconstruction error charts, incident lifecycle controls (`ANALYST`/`ADMIN`), correlated logs, and request/endpoint trace pivots to Log Explorer |
+| Log Explorer | `logs` | Aggregated log summary KPIs, multi-facet filtering, time presets, configurable auto-refresh, sorting, pagination, and cross-page trace pivoting (`aiops_logs`) |
 | System Health | `health` | Full component and configuration status |
 
 ## API Endpoints Used
@@ -56,4 +56,9 @@ npm run preview
 - `GET /aiops/incidents/{incident_id}` — Single incident details and audit events (`VIEWER`/`ANALYST`/`ADMIN`)
 - `PATCH /aiops/incidents/{incident_id}/status` — Incident lifecycle transition (`ANALYST`/`ADMIN`)
 - `GET /aiops/incidents/{incident_id}/logs` — Correlated incident logs (`VIEWER`/`ANALYST`/`ADMIN`; `refresh=true` requires `ANALYST`/`ADMIN`)
-- `GET /aiops/logs` — Structured log search and pagination (`VIEWER`/`ANALYST`/`ADMIN`)
+- `GET /aiops/logs` — Structured log search, filtering, sorting, and pagination (`VIEWER`/`ANALYST`/`ADMIN`)
+- `GET /aiops/logs/summary` — Bounded aggregated log monitoring statistics (`VIEWER`/`ANALYST`/`ADMIN`)
+  - **Purpose:** Computes dataset totals, severity breakdown (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`), HTTP `4xx`/`5xx` counts, and top active services in PostgreSQL (`memory_fallback` parity when unavailable); returns zero counts on empty datasets.
+  - **Query Parameters:** `service` (max 64 chars), `severity`, `severities` (multi-value / comma-separated), `start_time` / `end_time` (ISO-8601 UTC), `service_limit` (`1..50`, default `20`).
+  - **Response Behavior:** Returns `total_logs`, `severity_counts`, `http_4xx_count`, `http_5xx_count`, `distinct_services`, bounded `services` (`service`, `count`, `error_count`), `service_limit`, `filters`, and `storage_mode`.
+  - **Log Explorer Usage:** Fetched alongside `GET /aiops/logs` (using applied `service`, `severities`, `start_time`, `end_time`, and `service_limit=20`) to populate the 6 summary KPI cards, HTTP `4xx`/`5xx` & storage badges, clickable Top Services chips, and Service autocomplete suggestions.

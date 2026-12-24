@@ -29,8 +29,22 @@ function getEventTypeBadgeClass(eventType) {
       return 'badge-info'
     case 'status_changed':
       return 'badge-primary'
+    case 'triage_updated':
+      return 'badge-accent'
     default:
       return 'badge-muted'
+  }
+}
+
+function getEventCardModifierClass(eventType) {
+  switch (eventType) {
+    case 'triage_updated':
+      return 'audit-event-card--triage'
+    case 'incident_created':
+      return 'audit-event-card--created'
+    case 'status_changed':
+    default:
+      return 'audit-event-card--status'
   }
 }
 
@@ -114,8 +128,17 @@ function getActorRoleBadgeClass(actorRole) {
   }
 }
 
-export default function IncidentLifecyclePanel({ incidentId, incident = null, onUpdated }) {
+export default function IncidentLifecyclePanel({
+  incidentId,
+  incident = null,
+  detail: externalDetail = undefined,
+  loadingDetail: externalLoadingDetail = false,
+  detailError: externalDetailError = null,
+  onRefreshDetail,
+  onUpdated,
+}) {
   const { canManageIncidents, isAuthenticated, isAuthDisabled } = useAuth()
+  const usesExternalDetail = typeof onRefreshDetail === 'function' || externalDetail !== undefined
 
   const rawId = incidentId !== undefined ? incidentId : incident?.incident_id
   const normalizedId = typeof rawId === 'string'
@@ -124,10 +147,14 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
       ? String(rawId).trim() || null
       : null
 
-  const [detail, setDetail] = useState(null)
-  const [loadingDetail, setLoadingDetail] = useState(false)
-  const [detailError, setDetailError] = useState(null)
+  const [internalDetail, setInternalDetail] = useState(null)
+  const [internalLoadingDetail, setInternalLoadingDetail] = useState(false)
+  const [internalDetailError, setInternalDetailError] = useState(null)
   const [refreshNonce, setRefreshNonce] = useState(0)
+
+  const detail = usesExternalDetail ? (externalDetail ?? null) : internalDetail
+  const loadingDetail = usesExternalDetail ? Boolean(externalLoadingDetail) : internalLoadingDetail
+  const detailError = usesExternalDetail ? (externalDetailError ?? null) : internalDetailError
 
   const [note, setNote] = useState('')
   const [pendingStatus, setPendingStatus] = useState(null)
@@ -140,35 +167,40 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
   activeIdRef.current = normalizedId
 
   useEffect(() => {
-    setDetail(null)
-    setDetailError(null)
+    if (!usesExternalDetail) {
+      setInternalDetail(null)
+      setInternalDetailError(null)
+    }
     setNote('')
     setPendingStatus(null)
     setSubmitting(false)
     setActionError(null)
     setActionSuccess(null)
-  }, [normalizedId])
+  }, [normalizedId, usesExternalDetail])
 
   useEffect(() => {
+    if (usesExternalDetail) {
+      return undefined
+    }
     if (!normalizedId) {
-      setDetail(null)
-      setDetailError(null)
-      setLoadingDetail(false)
+      setInternalDetail(null)
+      setInternalDetailError(null)
+      setInternalLoadingDetail(false)
       return undefined
     }
 
     const controller = new AbortController()
     let active = true
 
-    setLoadingDetail(true)
-    setDetailError(null)
+    setInternalLoadingDetail(true)
+    setInternalDetailError(null)
 
     fetchIncidentDetail(normalizedId, { signal: controller.signal })
       .then((res) => {
         if (!active) return
-        setDetail(res?.incident ?? null)
-        setDetailError(null)
-        setLoadingDetail(false)
+        setInternalDetail(res?.incident ?? null)
+        setInternalDetailError(null)
+        setInternalLoadingDetail(false)
       })
       .catch(async (err) => {
         if (!active || err?.name === 'AbortError') return
@@ -176,15 +208,15 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
           ? formatDetailError(err, 'Failed to load incident details.')
           : await parseApiError(err, 'Failed to load incident details.')
         if (!active) return
-        setDetailError(message)
-        setLoadingDetail(false)
+        setInternalDetailError(message)
+        setInternalLoadingDetail(false)
       })
 
     return () => {
       active = false
       controller.abort()
     }
-  }, [normalizedId, refreshNonce])
+  }, [normalizedId, refreshNonce, usesExternalDetail])
 
   useEffect(() => {
     return () => {
@@ -198,7 +230,11 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
   const handleRefreshDetail = () => {
     if (!normalizedId || loadingDetail) return
     setActionError(null)
-    setRefreshNonce((n) => n + 1)
+    if (usesExternalDetail && typeof onRefreshDetail === 'function') {
+      onRefreshDetail()
+    } else {
+      setRefreshNonce((n) => n + 1)
+    }
   }
 
   const handleRequestTransition = (targetStatus) => {
@@ -250,10 +286,12 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
       }
 
       const updatedIncident = res?.incident ?? null
-      if (updatedIncident) {
-        setDetail(updatedIncident)
+      if (!usesExternalDetail && updatedIncident) {
+        setInternalDetail(updatedIncident)
       }
-      setDetailError(null)
+      if (!usesExternalDetail) {
+        setInternalDetailError(null)
+      }
       setPendingStatus(null)
       setNote('')
       setActionSuccess(
@@ -262,7 +300,7 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
       setSubmitting(false)
 
       if (typeof onUpdated === 'function' && updatedIncident) {
-        onUpdated(updatedIncident)
+        onUpdated(updatedIncident, { refreshDetail: true })
       }
     } catch (err) {
       if (err?.name === 'AbortError' || activeIdRef.current !== targetIncidentId) {
@@ -278,7 +316,11 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
       setSubmitting(false)
 
       if (err?.status === 409) {
-        setRefreshNonce((n) => n + 1)
+        if (usesExternalDetail && typeof onRefreshDetail === 'function') {
+          onRefreshDetail()
+        } else {
+          setRefreshNonce((n) => n + 1)
+        }
       }
     } finally {
       if (patchControllerRef.current === controller) {
@@ -612,16 +654,13 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
                 ? evt.actor_role.trim()
                 : null
 
+              const isTriageEvent = evt.event_type === 'triage_updated'
+              const cardModifier = getEventCardModifierClass(evt.event_type)
+
               return (
                 <div
                   key={eventKey}
-                  style={{
-                    padding: 'var(--spacing-sm) var(--spacing-md)',
-                    background: 'var(--color-bg-elevated)',
-                    border: '1px solid var(--color-border-soft)',
-                    borderLeft: '3px solid var(--color-primary)',
-                    borderRadius: 'var(--radius-sm)',
-                  }}
+                  className={`audit-event-card ${cardModifier}`}
                 >
                   <div
                     className="mb-sm"
@@ -645,19 +684,32 @@ export default function IncidentLifecyclePanel({ incidentId, incident = null, on
                         {evt.event_type || 'event'}
                       </span>
 
-                      <span style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
-                        {prevStatus ? (
-                          <span className={`badge ${getStatusBadgeClass(prevStatus)}`}>
-                            {prevStatus}
+                      {isTriageEvent ? (
+                        <span
+                          className="flex-center gap-xs"
+                          style={{ fontSize: '0.76rem', color: 'var(--color-text-muted)', flexWrap: 'wrap' }}
+                        >
+                          <span className="badge badge-muted">Triage Update</span>
+                          <span>Status unchanged:</span>
+                          <span className={`badge ${getStatusBadgeClass(nextStatus || prevStatus)}`}>
+                            {nextStatus || prevStatus || '—'}
                           </span>
-                        ) : (
-                          <span className="badge badge-muted">Initial</span>
-                        )}
-                        {' → '}
-                        <span className={`badge ${getStatusBadgeClass(nextStatus)}`}>
-                          {nextStatus || '—'}
                         </span>
-                      </span>
+                      ) : (
+                        <span style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
+                          {prevStatus ? (
+                            <span className={`badge ${getStatusBadgeClass(prevStatus)}`}>
+                              {prevStatus}
+                            </span>
+                          ) : (
+                            <span className="badge badge-muted">Initial</span>
+                          )}
+                          {' → '}
+                          <span className={`badge ${getStatusBadgeClass(nextStatus)}`}>
+                            {nextStatus || '—'}
+                          </span>
+                        </span>
+                      )}
                     </div>
 
                     <span

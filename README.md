@@ -29,7 +29,22 @@ Production-style e-commerce FastAPI backend, LSTM Autoencoder anomaly detection 
 3. **Configure local environment variables and PostgreSQL schema**:
    - Copy [ecommerce-demo/.env.example](ecommerce-demo/.env.example) to `ecommerce-demo/.env` (excluded from Git) and set your local PostgreSQL credentials (`ECOMMERCE_DB_USER`, `ECOMMERCE_DB_PASSWORD`, `ECOMMERCE_DB_HOST`, `ECOMMERCE_DB_PORT`, `ECOMMERCE_DB_NAME`) with `APP_ENV=development`.
    - Ensure required PostgreSQL e-commerce and AIOps tables are initialized before serving traffic; see [docs/DATABASE_AND_MIGRATIONS.md](docs/DATABASE_AND_MIGRATIONS.md) for schema prerequisites and setup instructions.
-   - *(Optional QA/demo without PostgreSQL)*: For isolated local browser/RBAC testing against a temporary SQLite database, see [ecommerce-demo/scripts/run_isolated_dashboard.py](ecommerce-demo/scripts/run_isolated_dashboard.py). Note that this isolated SQLite QA runner is for local testing only and is **not** equivalent to production PostgreSQL.
+   - *(Optional QA/demo without PostgreSQL)*: For isolated local browser/RBAC testing against a temporary SQLite database, run [ecommerce-demo/scripts/run_isolated_dashboard.py](ecommerce-demo/scripts/run_isolated_dashboard.py) from `ecommerce-demo/` (for local testing only; **not** equivalent to production PostgreSQL):
+     ```powershell
+     cd ecommerce-demo
+     # Standard isolated QA (no demo logs auto-seeded)
+     ..\venv\Scripts\python.exe scripts\run_isolated_dashboard.py
+
+     # Demo Mode: 2 QA logs + 200 demo logs (202 logs total)
+     ..\venv\Scripts\python.exe scripts\run_isolated_dashboard.py --include-demo-logs
+
+     # Demo Mode + Optional Cross-Service Trace Dataset (204 logs total)
+     # Adds 2 deterministic logs (auth-gateway /gateway/checkout at -90s and
+     # payments-service /payments/ at +45s) sharing Request ID req-qa-seed-0001
+     # with orders-service /orders/ so Log Explorer Request ID tracing can be
+     # verified across all 3 services (if venv is active: python scripts\run_isolated_dashboard.py --include-demo-logs --include-cross-service-trace)
+     ..\venv\Scripts\python.exe scripts\run_isolated_dashboard.py --include-demo-logs --include-cross-service-trace
+     ```
 4. **Start the FastAPI backend (local development only)**:
    ```powershell
    cd ecommerce-demo

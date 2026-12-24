@@ -1,5 +1,12 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { fetchHealth, fetchDatabaseHealth, fetchAiopsStatus, fetchIncidents } from '../api/client'
+import {
+  fetchHealth,
+  fetchDatabaseHealth,
+  fetchAiopsStatus,
+  fetchIncidents,
+  fetchPipelineStatus,
+  fetchIncidentSummary,
+} from '../api/client'
 
 const REFRESH_INTERVAL_MS = 5000
 
@@ -8,11 +15,15 @@ export function useDashboardData() {
   const [dbHealth, setDbHealth] = useState(null)
   const [aiopsStatus, setAiopsStatus] = useState(null)
   const [incidents, setIncidents] = useState(null)
+  const [pipelineStatus, setPipelineStatus] = useState(null)
+  const [incidentSummary, setIncidentSummary] = useState(null)
 
   const [healthError, setHealthError] = useState(null)
   const [dbError, setDbError] = useState(null)
   const [aiopsError, setAiopsError] = useState(null)
   const [incidentsError, setIncidentsError] = useState(null)
+  const [pipelineError, setPipelineError] = useState(null)
+  const [incidentSummaryError, setIncidentSummaryError] = useState(null)
 
   const [loading, setLoading] = useState(true)
   const [lastRefreshed, setLastRefreshed] = useState(null)
@@ -58,11 +69,13 @@ export function useDashboardData() {
 
     try {
       // Run all fetches concurrently; isolate failures per endpoint
-      const [h, db, aiops, inc] = await Promise.allSettled([
+      const [h, db, aiops, inc, pipe, incSum] = await Promise.allSettled([
         fetchHealth({ signal: controller.signal }),
         fetchDatabaseHealth({ signal: controller.signal }),
         fetchAiopsStatus({ signal: controller.signal }),
         fetchIncidents(100, { signal: controller.signal }),
+        fetchPipelineStatus({ signal: controller.signal }),
+        fetchIncidentSummary({}, { signal: controller.signal }),
       ])
 
       if (
@@ -73,7 +86,7 @@ export function useDashboardData() {
         return
       }
 
-      const anySucceeded = [h, db, aiops, inc].some(
+      const anySucceeded = [h, db, aiops, inc, pipe, incSum].some(
         (res) => res.status === 'fulfilled'
       )
 
@@ -88,6 +101,12 @@ export function useDashboardData() {
 
       if (inc.status === 'fulfilled') { setIncidents(inc.value); setIncidentsError(null) }
       else { setIncidentsError(inc.reason?.message || 'Unavailable'); setIncidents(null) }
+
+      if (pipe.status === 'fulfilled') { setPipelineStatus(pipe.value); setPipelineError(null) }
+      else { setPipelineError(pipe.reason?.message || 'Unavailable'); setPipelineStatus(null) }
+
+      if (incSum.status === 'fulfilled') { setIncidentSummary(incSum.value); setIncidentSummaryError(null) }
+      else { setIncidentSummaryError(incSum.reason?.message || 'Unavailable'); setIncidentSummary(null) }
 
       setLoading(false)
       if (anySucceeded) {
@@ -136,8 +155,8 @@ export function useDashboardData() {
   }, [])
 
   return {
-    health, dbHealth, aiopsStatus, incidents,
-    healthError, dbError, aiopsError, incidentsError,
+    health, dbHealth, aiopsStatus, incidents, pipelineStatus, incidentSummary,
+    healthError, dbError, aiopsError, incidentsError, pipelineError, incidentSummaryError,
     loading, lastRefreshed, refreshPaused, refreshCount,
     manualRefresh, togglePause,
   }

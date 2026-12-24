@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import RefreshBar from '../components/RefreshBar'
+import IncidentTriagePanel from '../components/IncidentTriagePanel'
 import IncidentLifecyclePanel from '../components/IncidentLifecyclePanel'
 import IncidentCorrelatedLogs from '../components/IncidentCorrelatedLogs'
+import { fetchIncidentDetail, parseApiError } from '../api/client'
+import { sanitizePivotEndpoint } from './LogExplorerPage'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid,
   Tooltip, ResponsiveContainer, Cell
@@ -94,6 +97,32 @@ function getIncidentOptionKey(inc, index) {
   return inc?.incident_id || `${inc?.timestamp_utc ?? ''}|${inc?.path ?? ''}|${index}`
 }
 
+function formatIncidentDetailError(err) {
+  const status = err?.status
+  const raw = typeof err?.message === 'string' ? err.message.replace(/[\r\n\t]+/g, ' ').trim() : ''
+  const safeMsg = raw.length > 220 ? `${raw.slice(0, 220)}…` : raw
+
+  if (status === 401) {
+    return 'Session expired or unauthorized (401). Please sign in again.'
+  }
+  if (status === 403) {
+    return 'Insufficient permissions (403): access to incident details was denied.'
+  }
+  if (status === 404) {
+    return 'Incident was not found or is unavailable in persistent storage (404).'
+  }
+  if (status === 503) {
+    return 'Persistent database is temporarily unavailable (503).'
+  }
+  if (status === 400) {
+    return safeMsg ? `Invalid incident request (400): ${safeMsg}` : 'Invalid incident request (400).'
+  }
+  if (typeof status === 'number' && status >= 500) {
+    return 'Server error retrieving incident details. Please retry.'
+  }
+  return safeMsg || 'Failed to load incident details.'
+}
+
 function IncidentSelector({ incidents, selectedKey, onSelect }) {
   if (!incidents?.length) return null
 
@@ -136,7 +165,7 @@ function IncidentSelector({ incidents, selectedKey, onSelect }) {
   )
 }
 
-export default function ExplainabilityPage({ data, preSelectedIncident }) {
+export default function ExplainabilityPage({ data, preSelectedIncident, onPivotToLogs }) {
   const { incidents, incidentsError, loading, lastRefreshed,
           refreshPaused, refreshCount, manualRefresh, togglePause } = data
 
@@ -188,7 +217,77 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
     return localIsNewer ? { ...baseIncident, ...localOverride } : baseIncident
   }, [baseIncident, localOverride])
 
-  const handleIncidentUpdated = useCallback((updatedIncident) => {
+  const activeSelectKey = matchedIndex >= 0 ? getIncidentOptionKey(incident, matchedIndex) : ''
+  const selectedIncidentId = incident?.incident_id ?? null
+  const isNonPersistentIncident =
+    incident?.persisted === false || incident?.storage_backend === 'memory_fallback'
+
+  const [incidentDetail, setIncidentDetail] = useState(null)
+  const [loadingIncidentDetail, setLoadingIncidentDetail] = useState(false)
+  const [incidentDetailError, setIncidentDetailError] = useState(null)
+  const [detailRefreshNonce, setDetailRefreshNonce] = useState(0)
+
+  const activeDetailIdRef = useRef(selectedIncidentId)
+  activeDetailIdRef.current = selectedIncidentId
+
+  useEffect(() => {
+    setIncidentDetail(null)
+    setIncidentDetailError(null)
+  }, [selectedIncidentId])
+
+  useEffect(() => {
+    if (!selectedIncidentId || isNonPersistentIncident) {
+      setLoadingIncidentDetail(false)
+      if (isNonPersistentIncident) {
+        setIncidentDetail(null)
+        setIncidentDetailError(null)
+      }
+      return undefined
+    }
+
+    const controller = new AbortController()
+    const targetId = selectedIncidentId
+    let active = true
+
+    setLoadingIncidentDetail(true)
+    setIncidentDetailError(null)
+
+    fetchIncidentDetail(targetId, { signal: controller.signal })
+      .then((res) => {
+        if (!active || controller.signal.aborted || activeDetailIdRef.current !== targetId) {
+          return
+        }
+        setIncidentDetail(res?.incident ?? null)
+        setIncidentDetailError(null)
+        setLoadingIncidentDetail(false)
+      })
+      .catch(async (err) => {
+        if (!active || err?.name === 'AbortError' || activeDetailIdRef.current !== targetId) {
+          return
+        }
+        const message = err?.status
+          ? formatIncidentDetailError(err)
+          : await parseApiError(err, 'Failed to load incident details.')
+        if (!active || activeDetailIdRef.current !== targetId) {
+          return
+        }
+        setIncidentDetailError(message)
+        setLoadingIncidentDetail(false)
+      })
+
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [selectedIncidentId, isNonPersistentIncident, detailRefreshNonce])
+
+  const handleRefreshDetail = useCallback(() => {
+    if (!selectedIncidentId || isNonPersistentIncident || loadingIncidentDetail) return
+    setIncidentDetailError(null)
+    setDetailRefreshNonce((n) => n + 1)
+  }, [selectedIncidentId, isNonPersistentIncident, loadingIncidentDetail])
+
+  const handleIncidentUpdated = useCallback((updatedIncident, options = {}) => {
     const updatedId = updatedIncident?.incident_id
     if (!updatedId) return
 
@@ -197,14 +296,27 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
       [updatedId]: updatedIncident,
     }))
 
+    if (activeDetailIdRef.current === updatedId) {
+      setIncidentDetail((prev) =>
+        prev && prev.incident_id === updatedId
+          ? { ...prev, ...updatedIncident }
+          : updatedIncident
+      )
+      setIncidentDetailError(null)
+      if (options?.refreshDetail) {
+        setDetailRefreshNonce((n) => n + 1)
+      }
+    }
+
     if (typeof manualRefresh === 'function') {
       manualRefresh()
     }
   }, [manualRefresh])
 
-  const activeSelectKey = matchedIndex >= 0 ? getIncidentOptionKey(incident, matchedIndex) : ''
-  const selectedIncidentId = incident?.incident_id ?? null
   const features = incident?.top_contributing_features ?? []
+  const cleanIncidentEndpoint = sanitizePivotEndpoint(incident?.path)
+  const canPivotEndpoint =
+    typeof onPivotToLogs === 'function' && Boolean(cleanIncidentEndpoint)
 
   return (
     <div className="page-container">
@@ -273,6 +385,22 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
                     {incident.status && (
                       <span className="badge badge-muted">{incident.status}</span>
                     )}
+                    {canPivotEndpoint && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          onPivotToLogs({
+                            endpoint: cleanIncidentEndpoint,
+                            timestamp_utc: incident.timestamp_utc,
+                            window_seconds: 30,
+                          })
+                        }
+                        title={`Open Log Explorer filtered to ${cleanIncidentEndpoint} (±30s)`}
+                      >
+                        Inspect Endpoint Logs
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="grid-4">
@@ -333,10 +461,26 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
                 )}
               </div>
 
+              {/* Incident Triage Workbench (Stage 3.3.3B) */}
+              <IncidentTriagePanel
+                incidentId={selectedIncidentId}
+                incident={incident}
+                detail={incidentDetail}
+                loadingDetail={loadingIncidentDetail}
+                detailError={incidentDetailError}
+                onRefreshDetail={handleRefreshDetail}
+                onUpdated={handleIncidentUpdated}
+                onPivotToLogs={onPivotToLogs}
+              />
+
               {/* Incident Lifecycle & Audit Timeline (Stage 6.4) */}
               <IncidentLifecyclePanel
                 incidentId={selectedIncidentId}
                 incident={incident}
+                detail={incidentDetail}
+                loadingDetail={loadingIncidentDetail}
+                detailError={incidentDetailError}
+                onRefreshDetail={handleRefreshDetail}
                 onUpdated={handleIncidentUpdated}
               />
 
@@ -397,7 +541,10 @@ export default function ExplainabilityPage({ data, preSelectedIncident }) {
               )}
 
               {/* Incident Correlated Logs (Stage 6.2) */}
-              <IncidentCorrelatedLogs incidentId={selectedIncidentId} />
+              <IncidentCorrelatedLogs
+                incidentId={selectedIncidentId}
+                onPivotToLogs={onPivotToLogs}
+              />
             </>
           )}
         </>

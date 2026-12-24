@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { fetchIncidentLogs, parseApiError } from '../api/client'
 import { useAuth } from '../context/AuthContext'
+import { isValidTraceRequestId, sanitizePivotEndpoint } from '../pages/LogExplorerPage'
 
 const DEFAULT_WINDOW_SECONDS = 30
 const DEFAULT_LIMIT = 25
@@ -111,7 +112,7 @@ function formatFriendlyError(err) {
   return rawMessage
 }
 
-export default function IncidentCorrelatedLogs({ incidentId }) {
+export default function IncidentCorrelatedLogs({ incidentId, onPivotToLogs }) {
   const { canRefreshCorrelations, isAuthenticated, isAuthDisabled } = useAuth()
   const normalizedId = incidentId ?? null
 
@@ -291,6 +292,8 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
   const currentLimit = data?.limit ?? DEFAULT_LIMIT
   const currentOffset = data?.offset ?? queryState.offset
   const hasMore = Boolean(data?.has_more)
+  const headerRequestId = isValidTraceRequestId(data?.request_id) ? data.request_id.trim() : ''
+  const canTraceHeaderRequest = typeof onPivotToLogs === 'function' && Boolean(headerRequestId)
 
   return (
     <div className="card">
@@ -342,6 +345,17 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
               </option>
             ))}
           </select>
+
+          {canTraceHeaderRequest && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => onPivotToLogs({ request_id: headerRequestId })}
+              title={`Trace request ${headerRequestId} across services in Log Explorer`}
+            >
+              Trace Request in Log Explorer
+            </button>
+          )}
 
           {canRefreshCorrelations && (
             <button
@@ -494,6 +508,21 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
                   const endpointDisplay = log.path
                     ? `${log.method ? `${log.method} ` : ''}${log.path}`
                     : '—'
+                  const rowRequestId = isValidTraceRequestId(log?.request_id)
+                    ? log.request_id.trim()
+                    : ''
+                  const rowEndpoint = sanitizePivotEndpoint(log?.path)
+                  const rowPivotPayload = rowRequestId
+                    ? { request_id: rowRequestId }
+                    : rowEndpoint
+                      ? {
+                          endpoint: rowEndpoint,
+                          timestamp_utc: log?.timestamp_utc,
+                          window_seconds: windowSeconds,
+                        }
+                      : null
+                  const canTraceRow =
+                    typeof onPivotToLogs === 'function' && rowPivotPayload !== null
 
                   return (
                     <Fragment key={rowKey}>
@@ -569,13 +598,37 @@ export default function IncidentCorrelatedLogs({ incidentId }) {
                           {log.message || '—'}
                         </td>
                         <td onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => toggleExpand(rowKey)}
-                          >
-                            {isExpanded ? 'Hide' : 'Inspect'}
-                          </button>
+                          <div className="flex-center gap-xs" style={{ whiteSpace: 'nowrap' }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => toggleExpand(rowKey)}
+                            >
+                              {isExpanded ? 'Hide' : 'Inspect'}
+                            </button>
+                            {canTraceRow && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  onPivotToLogs(rowPivotPayload)
+                                }}
+                                title={
+                                  rowRequestId
+                                    ? `Trace request ${rowRequestId} in Log Explorer`
+                                    : `Inspect logs for ${rowEndpoint} (±${windowSeconds}s) in Log Explorer`
+                                }
+                                aria-label={
+                                  rowRequestId
+                                    ? `Trace request ${rowRequestId} in Log Explorer`
+                                    : `Inspect logs for ${rowEndpoint} in Log Explorer`
+                                }
+                              >
+                                Trace
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
 

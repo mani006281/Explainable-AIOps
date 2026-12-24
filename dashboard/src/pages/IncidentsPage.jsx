@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import RefreshBar from '../components/RefreshBar'
+import { sanitizePivotEndpoint } from './LogExplorerPage'
 
 function StatusCodeBadge({ code }) {
   if (!code) return <span className="badge badge-muted">—</span>
@@ -22,7 +23,7 @@ function formatTimestamp(ts) {
   } catch { return ts }
 }
 
-export default function IncidentsPage({ data, onSelectIncident }) {
+export default function IncidentsPage({ data, onSelectIncident, onPivotToLogs }) {
   const { incidents, incidentsError, loading, lastRefreshed,
           refreshPaused, refreshCount, manualRefresh, togglePause } = data
 
@@ -159,6 +160,8 @@ export default function IncidentsPage({ data, onSelectIncident }) {
               {filtered.map((inc, i) => {
                 const topFeat = inc.top_contributing_features?.[0]
                 const rowKey = inc.incident_id ?? `${inc.timestamp_utc ?? 'row'}-${inc.path ?? ''}-${i}`
+                const cleanEndpoint = sanitizePivotEndpoint(inc?.path)
+                const canPivot = typeof onPivotToLogs === 'function' && Boolean(cleanEndpoint)
                 return (
                   <tr
                     key={rowKey}
@@ -187,23 +190,44 @@ export default function IncidentsPage({ data, onSelectIncident }) {
                       {topFeat?.feature ?? '—'}
                     </td>
                     <td onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        onClick={() => handleRowClick(inc, i)}
-                        aria-label={`View explainability details for ${inc.incident_id || `incident ${i + 1}`}`}
-                        style={{
-                          background: 'none',
-                          border: 'none',
-                          padding: '2px 4px',
-                          font: 'inherit',
-                          fontSize: '0.72rem',
-                          color: 'var(--color-primary)',
-                          cursor: 'pointer',
-                          fontWeight: 600,
-                        }}
-                      >
-                        View →
-                      </button>
+                      <div className="flex-center gap-xs" style={{ whiteSpace: 'nowrap' }}>
+                        <button
+                          type="button"
+                          onClick={() => handleRowClick(inc, i)}
+                          aria-label={`View explainability details for ${inc.incident_id || `incident ${i + 1}`}`}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            padding: '2px 4px',
+                            font: 'inherit',
+                            fontSize: '0.72rem',
+                            color: 'var(--color-primary)',
+                            cursor: 'pointer',
+                            fontWeight: 600,
+                          }}
+                        >
+                          View →
+                        </button>
+                        {canPivot && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onPivotToLogs({
+                                endpoint: cleanEndpoint,
+                                timestamp_utc: inc.timestamp_utc,
+                                window_seconds: 30,
+                              })
+                            }}
+                            title={`Inspect logs for ${cleanEndpoint} (±30s) in Log Explorer`}
+                            aria-label={`Inspect logs for ${inc.incident_id || cleanEndpoint} in Log Explorer`}
+                            style={{ padding: '2px 7px', fontSize: '0.7rem' }}
+                          >
+                            Logs →
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 )

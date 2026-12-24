@@ -27,9 +27,9 @@ import threading
 import uuid
 from collections import deque
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload, sessionmaker
@@ -39,7 +39,15 @@ from app.incident_models import (
     AiopsBase,
     AiopsIncident,
     AiopsIncidentEvent,
+    AiopsIncidentLogLink,
     AiopsIncidentRequest,
+    AiopsLog,
+)
+from app.log_ingestion import (
+    _escape_like_pattern,
+    _reject_nul_bytes,
+    parse_iso_utc_timestamp,
+    sanitize_log_text,
 )
 from app.logging.logger import get_logger
 
@@ -47,6 +55,16 @@ from app.logging.logger import get_logger
 logger = get_logger()
 
 MAX_INCIDENTS: int = 100
+MAX_INCIDENT_QUERY_OFFSET: int = 10000
+MAX_INCIDENT_SEARCH_LENGTH: int = 256
+MAX_TRIAGE_SUMMARY_LENGTH: int = 2000
+MAX_RESPONSE_ACTION_LENGTH: int = 2000
+MAX_OPERATOR_NOTE_LENGTH: int = 500
+DEFAULT_ADVISORY_CORRELATED_LOGS_LIMIT: int = 25
+MAX_ADVISORY_CORRELATED_LOGS_LIMIT: int = 50
+
+_UNSET = object()
+
 DEFAULT_SEVERITY: str = "Medium"
 VALID_SEVERITIES: tuple[str, ...] = ("Low", "Medium", "High", "Critical")
 VALID_STATUSES: tuple[str, ...] = ("Open", "Acknowledged", "Resolved")
@@ -55,6 +73,11 @@ ALLOWED_STATUS_TRANSITIONS: dict[str, set[str]] = {
     "Acknowledged": {"Resolved"},
     "Resolved": set(),
 }
+
+ADVISORY_DISCLAIMER: str = (
+    "Statistical signals and temporal correlations are investigation leads, "
+    "not proven causal root causes."
+)
 
 _INCIDENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
@@ -116,6 +139,10 @@ class InvalidIncidentStatusError(ValueError):
 
 class InvalidStatusTransitionError(ValueError):
     """Raised when a requested status transition violates the lifecycle."""
+
+
+class InvalidTriageUpdateError(ValueError):
+    """Raised when a triage update payload fails validation."""
 
 
 class IncidentDatabaseError(RuntimeError):
@@ -205,7 +232,12 @@ def _format_dt(value: Optional[datetime]) -> Optional[str]:
 
 def validate_incident_id(incident_id: str) -> str:
     """Validate incident_id format to prevent malformed lookups."""
-    cleaned = str(incident_id or "").strip()
+    if not isinstance(incident_id, str):
+        raise InvalidIncidentIdError(
+            "Invalid incident_id format. Expected 3-64 alphanumeric, '-' or '_' characters."
+        )
+    _reject_nul_bytes(incident_id, "incident_id")
+    cleaned = incident_id.strip()
     if not _INCIDENT_ID_PATTERN.match(cleaned):
         raise InvalidIncidentIdError(
             "Invalid incident_id format. Expected 3-64 alphanumeric, '-' or '_' characters."
@@ -215,7 +247,12 @@ def validate_incident_id(incident_id: str) -> str:
 
 def validate_status(status: str) -> str:
     """Validate and normalize a lifecycle status string."""
-    cleaned = str(status or "").strip()
+    if not isinstance(status, str):
+        raise InvalidIncidentStatusError(
+            f"Invalid status. Allowed values: {', '.join(VALID_STATUSES)}."
+        )
+    _reject_nul_bytes(status, "status")
+    cleaned = status.strip()
     if cleaned not in VALID_STATUSES:
         raise InvalidIncidentStatusError(
             f"Invalid status '{cleaned}'. Allowed values: {', '.join(VALID_STATUSES)}."
@@ -290,9 +327,76 @@ def _serialize_event(event: AiopsIncidentEvent) -> dict:
     }
 
 
+def _load_incident_request_ids(
+    session: Any,
+    incident_ids: Sequence[str],
+) -> dict[str, str]:
+    """Batch-load optional request_id mappings for serialized incidents."""
+    clean_ids = [inc_id for inc_id in incident_ids if isinstance(inc_id, str) and inc_id]
+    if not clean_ids:
+        return {}
+    rows = session.execute(
+        select(
+            AiopsIncidentRequest.incident_id,
+            AiopsIncidentRequest.request_id,
+        ).where(AiopsIncidentRequest.incident_id.in_(clean_ids))
+    ).all()
+    return {str(inc_id): str(req_id) for inc_id, req_id in rows if req_id is not None}
+
+
+def _load_bounded_correlated_logs_for_guidance(
+    session: Any,
+    incident_id: str,
+    *,
+    limit: int = DEFAULT_ADVISORY_CORRELATED_LOGS_LIMIT,
+) -> list[dict[str, Any]]:
+    """
+    Safely read a bounded summary of already-persisted correlated logs for an incident.
+    Never triggers correlation writes and never loads unbounded logs.
+    """
+    safe_limit = max(1, min(int(limit), MAX_ADVISORY_CORRELATED_LOGS_LIMIT))
+    try:
+        rows = session.execute(
+            select(AiopsIncidentLogLink, AiopsLog)
+            .join(AiopsLog, AiopsIncidentLogLink.log_id == AiopsLog.log_id)
+            .where(AiopsIncidentLogLink.incident_id == incident_id)
+            .order_by(
+                AiopsIncidentLogLink.correlation_score.desc(),
+                AiopsLog.timestamp_utc.desc(),
+                AiopsLog.id.desc(),
+            )
+            .limit(safe_limit)
+        ).all()
+    except SQLAlchemyError:
+        return []
+
+    items: list[dict[str, Any]] = []
+    for link_row, log_row in rows:
+        items.append(
+            {
+                "log_id": log_row.log_id,
+                "service": log_row.service,
+                "severity": log_row.severity,
+                "path": log_row.path,
+                "status_code": log_row.status_code,
+                "response_time_ms": (
+                    round(float(log_row.response_time_ms), 2)
+                    if log_row.response_time_ms is not None
+                    else None
+                ),
+                "error_type": log_row.error_type,
+                "request_id": log_row.request_id,
+                "correlation_type": link_row.correlation_type,
+                "correlation_score": round(float(link_row.correlation_score), 4),
+            }
+        )
+    return items
+
+
 def _serialize_incident(
     incident: AiopsIncident,
     include_events: bool = False,
+    request_id: Optional[str] = None,
 ) -> dict:
     payload = {
         "incident_id": incident.incident_id,
@@ -308,6 +412,7 @@ def _serialize_incident(
         "top_contributing_features": incident.top_contributing_features or [],
         "rca_summary": incident.rca_summary,
         "response_action": incident.response_action,
+        "request_id": request_id,
         "explanation": EXPLANATION_TEXT,
         "persisted": True,
         "storage_backend": "postgresql",
@@ -450,10 +555,7 @@ def record_incident(
                 session.commit()
                 session.refresh(incident_row)
 
-            serialized = _serialize_incident(incident_row)
-            if record["request_id"] is not None:
-                serialized["request_id"] = record["request_id"]
-            return serialized
+            return _serialize_incident(incident_row, request_id=record["request_id"])
 
         except SQLAlchemyError as exc:
             logger.error(
@@ -489,51 +591,446 @@ def record_incident(
 
 
 # ---------------------------------------------------------------------------
-# Read & Lifecycle Update Operations
+# Filtering, Pagination, Summary & Triage Validation Helpers
 # ---------------------------------------------------------------------------
 
-def query_incidents(
-    limit: int = MAX_INCIDENTS,
-    offset: int = 0,
+def _validate_severity_filter(severity: Optional[str]) -> Optional[str]:
+    if severity is None:
+        return None
+    if not isinstance(severity, str):
+        raise ValueError(
+            f"Invalid severity. Allowed values: {', '.join(VALID_SEVERITIES)}."
+        )
+    _reject_nul_bytes(severity, "severity")
+    cleaned = severity.strip()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_SEVERITIES:
+        raise ValueError(
+            f"Invalid severity '{cleaned}'. Allowed values: {', '.join(VALID_SEVERITIES)}."
+        )
+    return cleaned
+
+
+def _validate_incident_search_keyword(q: Optional[str]) -> Optional[str]:
+    if q is None:
+        return None
+    if not isinstance(q, str):
+        raise ValueError("Search query 'q' must be a string.")
+    _reject_nul_bytes(q, "q")
+    cleaned = q.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_INCIDENT_SEARCH_LENGTH:
+        raise ValueError(
+            f"Search query 'q' must not exceed {MAX_INCIDENT_SEARCH_LENGTH} characters."
+        )
+    return cleaned
+
+
+def _normalize_incident_query_filters(
+    *,
     status: Optional[str] = None,
     severity: Optional[str] = None,
-) -> tuple[list[dict], int, str]:
-    """
-    Retrieve incidents newest-first from PostgreSQL with optional filters
-    and bounded pagination.
-
-    Returns (incidents, total_matching_count, storage_mode).
-    Falls back to in-memory records if PostgreSQL is unreachable.
-    """
-    clamped_limit = max(1, min(int(limit), MAX_INCIDENTS))
-    safe_offset = max(0, int(offset))
-
-    normalized_status: Optional[str] = None
-    if status is not None and status.strip():
-        normalized_status = validate_status(status)
-
-    normalized_severity: Optional[str] = None
-    if severity is not None and severity.strip():
-        cleaned_sev = severity.strip()
-        if cleaned_sev not in VALID_SEVERITIES:
-            raise ValueError(
-                f"Invalid severity '{cleaned_sev}'. Allowed values: {', '.join(VALID_SEVERITIES)}."
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    q: Optional[str] = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate and normalize incident query/summary filter arguments."""
+    norm_status: Optional[str] = None
+    if status is not None:
+        if not isinstance(status, str):
+            raise InvalidIncidentStatusError(
+                f"Invalid status. Allowed values: {', '.join(VALID_STATUSES)}."
             )
-        normalized_severity = cleaned_sev
+        _reject_nul_bytes(status, "status")
+        if status.strip():
+            norm_status = validate_status(status)
 
+    norm_severity = _validate_severity_filter(severity)
+    norm_q = _validate_incident_search_keyword(q)
+    start_dt = parse_iso_utc_timestamp(start_time, param_name="start_time")
+    end_dt = parse_iso_utc_timestamp(end_time, param_name="end_time")
+
+    if start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise ValueError("start_time must be earlier than or equal to end_time.")
+
+    normalized = {
+        "status": norm_status,
+        "severity": norm_severity,
+        "start_dt": start_dt,
+        "end_dt": end_dt,
+        "q": norm_q,
+        "q_lower": norm_q.lower() if norm_q is not None else None,
+    }
+    applied_filters = {
+        "status": norm_status,
+        "severity": norm_severity,
+        "start_time": start_dt.isoformat() if start_dt is not None else None,
+        "end_time": end_dt.isoformat() if end_dt is not None else None,
+        "q": norm_q,
+    }
+    return normalized, applied_filters
+
+
+def validate_incident_pagination(
+    limit: int,
+    offset: int,
+    *,
+    strict_limit: bool = False,
+) -> tuple[int, int]:
+    """Validate bounded incident pagination parameters."""
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer.")
+    if strict_limit:
+        if not (1 <= limit <= MAX_INCIDENTS):
+            raise ValueError(f"limit must be between 1 and {MAX_INCIDENTS}.")
+        resolved_limit = limit
+    else:
+        resolved_limit = max(1, min(limit, MAX_INCIDENTS))
+
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise ValueError("offset must be an integer.")
+    if not (0 <= offset <= MAX_INCIDENT_QUERY_OFFSET):
+        raise ValueError(
+            f"offset must be between 0 and {MAX_INCIDENT_QUERY_OFFSET}."
+        )
+    return resolved_limit, offset
+
+
+def _build_sql_incident_conditions(filters: dict[str, Any]) -> list[Any]:
+    """Build parameterized SQLAlchemy filter predicates for AiopsIncident."""
+    conditions: list[Any] = []
+    if filters["status"] is not None:
+        conditions.append(AiopsIncident.status == filters["status"])
+    if filters["severity"] is not None:
+        conditions.append(AiopsIncident.severity == filters["severity"])
+    if filters["start_dt"] is not None:
+        conditions.append(AiopsIncident.timestamp_utc >= filters["start_dt"])
+    if filters["end_dt"] is not None:
+        conditions.append(AiopsIncident.timestamp_utc <= filters["end_dt"])
+    if filters["q"] is not None:
+        escaped = _escape_like_pattern(filters["q"])
+        like_pattern = f"%{escaped}%"
+        req_match_subq = select(AiopsIncidentRequest.incident_id).where(
+            AiopsIncidentRequest.request_id.ilike(like_pattern, escape="\\")
+        )
+        conditions.append(
+            or_(
+                AiopsIncident.incident_id.ilike(like_pattern, escape="\\"),
+                AiopsIncident.path.ilike(like_pattern, escape="\\"),
+                AiopsIncident.rca_summary.ilike(like_pattern, escape="\\"),
+                AiopsIncident.response_action.ilike(like_pattern, escape="\\"),
+                AiopsIncident.incident_id.in_(req_match_subq),
+            )
+        )
+    return conditions
+
+
+def _parse_fallback_incident_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return (
+            value.replace(tzinfo=timezone.utc)
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc)
+        )
+    parsed = parse_iso_utc_timestamp(str(value or ""), param_name="fallback_timestamp")
+    return parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _matches_fallback_incident(rec: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Evaluate normalized incident filters against an in-memory fallback record."""
+    if filters["status"] is not None and rec.get("status") != filters["status"]:
+        return False
+    if filters["severity"] is not None and rec.get("severity") != filters["severity"]:
+        return False
+    if filters["start_dt"] is not None or filters["end_dt"] is not None:
+        rec_ts = _parse_fallback_incident_dt(rec.get("timestamp_utc"))
+        if filters["start_dt"] is not None and rec_ts < filters["start_dt"]:
+            return False
+        if filters["end_dt"] is not None and rec_ts > filters["end_dt"]:
+            return False
+    q_lower = filters["q_lower"]
+    if q_lower is not None:
+        haystacks = (
+            rec.get("incident_id"),
+            rec.get("path"),
+            rec.get("rca_summary"),
+            rec.get("response_action"),
+            rec.get("request_id"),
+        )
+        if not any(q_lower in str(val or "").lower() for val in haystacks):
+            return False
+    return True
+
+
+def _normalize_optional_triage_field(
+    value: Any,
+    *,
+    field_name: str,
+    max_length: int,
+) -> Optional[str]:
+    """
+    Validate and sanitize a supplied triage field (`rca_summary` or `response_action`).
+    Returns None when cleared explicitly (`None` or whitespace-only string).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidTriageUpdateError(f"{field_name} must be a string or null.")
+    _reject_nul_bytes(value, field_name)
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_length:
+        raise InvalidTriageUpdateError(
+            f"{field_name} must not exceed {max_length} characters."
+        )
+    return sanitize_log_text(cleaned)
+
+
+def _normalize_operator_note(operator_note: Optional[str]) -> Optional[str]:
+    if operator_note is None:
+        return None
+    if not isinstance(operator_note, str):
+        raise InvalidTriageUpdateError("operator_note must be a string or null.")
+    _reject_nul_bytes(operator_note, "operator_note")
+    cleaned = operator_note.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_OPERATOR_NOTE_LENGTH:
+        raise InvalidTriageUpdateError(
+            f"operator_note must not exceed {MAX_OPERATOR_NOTE_LENGTH} characters."
+        )
+    return sanitize_log_text(cleaned)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Advisory Investigation Guidance (Pure, Read-Only)
+# ---------------------------------------------------------------------------
+
+def build_advisory_triage_guidance(
+    incident: dict[str, Any],
+    *,
+    correlated_logs: Optional[Sequence[dict[str, Any]]] = None,
+    max_correlated_logs: int = DEFAULT_ADVISORY_CORRELATED_LOGS_LIMIT,
+) -> dict[str, Any]:
+    """
+    Build deterministic, strictly advisory investigation guidance from existing
+    incident telemetry, LSTM reconstruction-error features, and bounded
+    already-persisted correlated logs.
+
+    Pure helper: performs zero database writes, zero ML inference, zero model/
+    threshold changes, and never writes to `rca_summary` or `response_action`.
+    """
+    if isinstance(max_correlated_logs, bool) or not isinstance(max_correlated_logs, int):
+        raise ValueError("max_correlated_logs must be an integer.")
+    bounded_log_limit = max(1, min(max_correlated_logs, MAX_ADVISORY_CORRELATED_LOGS_LIMIT))
+
+    path = str(incident.get("path") or "/")
+    raw_sc = incident.get("status_code")
+    status_code = (
+        int(raw_sc)
+        if not isinstance(raw_sc, bool) and isinstance(raw_sc, (int, float))
+        else None
+    )
+    raw_rt = incident.get("response_time_ms")
+    response_time_ms = (
+        round(float(raw_rt), 2)
+        if not isinstance(raw_rt, bool) and isinstance(raw_rt, (int, float))
+        else None
+    )
+    raw_err = incident.get("reconstruction_error")
+    recon_error = (
+        round(float(raw_err), 6)
+        if not isinstance(raw_err, bool) and isinstance(raw_err, (int, float))
+        else None
+    )
+    raw_thresh = incident.get("threshold")
+    threshold = (
+        round(float(raw_thresh), 6)
+        if not isinstance(raw_thresh, bool) and isinstance(raw_thresh, (int, float))
+        else None
+    )
+    request_id = _sanitize_optional_request_id(incident.get("request_id"))
+
+    raw_features = incident.get("top_contributing_features")
+    top_features: list[str] = []
+    if isinstance(raw_features, Sequence) and not isinstance(raw_features, (str, bytes)):
+        for item in raw_features:
+            if isinstance(item, dict):
+                fname = str(item.get("feature") or "").strip()
+                if fname and fname not in top_features:
+                    top_features.append(fname)
+
+    bounded_logs = [
+        item for item in list(correlated_logs or [])[:bounded_log_limit]
+        if isinstance(item, dict)
+    ]
+
+    correlated_services = sorted(
+        {
+            str(item["service"]).strip()
+            for item in bounded_logs
+            if isinstance(item.get("service"), str) and item["service"].strip()
+        }
+    )
+    correlation_types = sorted(
+        {
+            str(item["correlation_type"]).strip()
+            for item in bounded_logs
+            if isinstance(item.get("correlation_type"), str)
+            and item["correlation_type"].strip()
+        }
+    )
+    observed_error_types = sorted(
+        {
+            str(item["error_type"]).strip()
+            for item in bounded_logs
+            if isinstance(item.get("error_type"), str) and item["error_type"].strip()
+        }
+    )
+    exact_match_count = sum(
+        1 for item in bounded_logs if item.get("correlation_type") == "exact_request_id"
+    )
+
+    recommended_checks: list[str] = []
+
+    def _add_check(text: str) -> None:
+        if text not in recommended_checks:
+            recommended_checks.append(text)
+
+    feature_set = set(top_features)
+
+    if request_id is not None:
+        if correlated_services:
+            _add_check(
+                f"Inspect trace logs matching request_id '{request_id}' across "
+                f"{', '.join(correlated_services)}."
+            )
+        else:
+            _add_check(
+                f"Search structured logs for request_id '{request_id}' to verify "
+                f"upstream and downstream behavior around {path}."
+            )
+
+    if "is_connection_error" in feature_set or status_code == 0:
+        _add_check(
+            f"Investigate downstream connectivity, socket timeouts, or connection resets impacting {path}."
+        )
+
+    if (
+        (status_code is not None and status_code >= 400)
+        or bool(feature_set & {"is_http_error", "status_400", "status_404", "status_other"})
+    ):
+        status_label = f"HTTP {status_code}" if status_code is not None else "HTTP error statuses"
+        _add_check(
+            f"Review server and handler failure logs for {status_label} responses on {path}."
+        )
+
+    if (
+        (response_time_ms is not None and response_time_ms >= 1000.0)
+        or bool(feature_set & {"response_time_ms", "log_response_time"})
+    ):
+        rt_label = f"{response_time_ms:.2f} ms" if response_time_ms is not None else "elevated latency"
+        _add_check(
+            f"Check response latency ({rt_label}) and slow upstream or database dependencies for {path}."
+        )
+
+    if bool(feature_set & {"endpoint_health", "endpoint_products", "endpoint_latency", "endpoint_other"}):
+        _add_check(
+            f"Review recent endpoint traffic mix and transition patterns on {path}; "
+            "repetitive single-endpoint requests can raise LSTM sequence deviation."
+        )
+
+    if bounded_logs and correlated_services:
+        _add_check(
+            f"Inspect correlated logs across {', '.join(correlated_services)} "
+            f"({len(bounded_logs)} linked record(s), {exact_match_count} exact request_id match(es)) "
+            "for downstream error propagation."
+        )
+
+    if observed_error_types:
+        _add_check(
+            f"Check observed exception/error categories in correlated logs: {', '.join(observed_error_types)}."
+        )
+
+    if not recommended_checks:
+        _add_check(
+            f"Review structured logs in a +/- 30s window around {path} to validate whether the statistical deviation reflects an operational fault."
+        )
+
+    summary_parts = [f"Statistical deviation observed on {path}"]
+    metric_details: list[str] = []
+    if status_code is not None:
+        metric_details.append(f"HTTP {status_code}")
+    if response_time_ms is not None:
+        metric_details.append(f"latency {response_time_ms:.2f} ms")
+    if recon_error is not None and threshold is not None:
+        metric_details.append(f"reconstruction error {recon_error:.6f} vs threshold {threshold:.6f}")
+    if metric_details:
+        summary_parts.append(f"({', '.join(metric_details)}).")
+    else:
+        summary_parts[-1] += "."
+
+    if top_features:
+        summary_parts.append(
+            f"Highest reconstruction-error features: {', '.join(top_features)}."
+        )
+
+    if bounded_logs:
+        corr_svc_text = (
+            f" across {', '.join(correlated_services)}" if correlated_services else ""
+        )
+        summary_parts.append(
+            f"Correlated evidence includes {len(bounded_logs)} linked log(s){corr_svc_text}."
+        )
+    else:
+        summary_parts.append("No persisted correlated logs were available for this incident.")
+
+    return {
+        "advisory_only": True,
+        "deterministic": True,
+        "is_causal_proof": False,
+        "disclaimer": ADVISORY_DISCLAIMER,
+        "suggested_summary": " ".join(summary_parts),
+        "recommended_checks": recommended_checks,
+        "evidence_used": {
+            "path": path,
+            "status_code": status_code,
+            "response_time_ms": response_time_ms,
+            "reconstruction_error": recon_error,
+            "threshold": threshold,
+            "request_id": request_id,
+            "top_features": top_features,
+            "correlated_log_count": len(bounded_logs),
+            "exact_request_match_count": exact_match_count,
+            "correlated_services": correlated_services,
+            "correlation_types": correlation_types,
+            "observed_error_types": observed_error_types,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Read, Summary & Lifecycle / Triage Update Operations
+# ---------------------------------------------------------------------------
+
+def _execute_incident_query(
+    *,
+    clamped_limit: int,
+    safe_offset: int,
+    filters: dict[str, Any],
+) -> tuple[list[dict], int, str]:
     if _ensure_tables_ready():
         try:
+            conditions = _build_sql_incident_conditions(filters)
             with _SessionLocal() as session:
                 stmt = select(AiopsIncident)
                 count_stmt = select(func.count()).select_from(AiopsIncident)
-
-                if normalized_status is not None:
-                    stmt = stmt.where(AiopsIncident.status == normalized_status)
-                    count_stmt = count_stmt.where(AiopsIncident.status == normalized_status)
-
-                if normalized_severity is not None:
-                    stmt = stmt.where(AiopsIncident.severity == normalized_severity)
-                    count_stmt = count_stmt.where(AiopsIncident.severity == normalized_severity)
+                if conditions:
+                    stmt = stmt.where(*conditions)
+                    count_stmt = count_stmt.where(*conditions)
 
                 total_count = int(session.execute(count_stmt).scalar_one())
                 rows = (
@@ -548,7 +1045,14 @@ def query_incidents(
                     .scalars()
                     .all()
                 )
-                return ([_serialize_incident(r) for r in rows], total_count, "postgresql")
+                req_map = _load_incident_request_ids(
+                    session, [r.incident_id for r in rows]
+                )
+                serialized = [
+                    _serialize_incident(r, request_id=req_map.get(r.incident_id))
+                    for r in rows
+                ]
+                return (serialized, total_count, "postgresql")
         except SQLAlchemyError as exc:
             logger.error(
                 "AIOps: Failed to query incidents from PostgreSQL; using in-memory fallback",
@@ -561,17 +1065,220 @@ def query_incidents(
                 },
             )
 
-    # Degraded-mode fallback
     with _fallback_lock:
-        records = list(reversed(_fallback_history))
+        snapshot = list(reversed(_fallback_history))
 
-    if normalized_status is not None:
-        records = [r for r in records if r.get("status") == normalized_status]
-    if normalized_severity is not None:
-        records = [r for r in records if r.get("severity") == normalized_severity]
+    matched = [r for r in snapshot if _matches_fallback_incident(r, filters)]
+    total_fallback = len(matched)
+    return (
+        matched[safe_offset : safe_offset + clamped_limit],
+        total_fallback,
+        "memory_fallback",
+    )
 
-    total_fallback = len(records)
-    return (records[safe_offset : safe_offset + clamped_limit], total_fallback, "memory_fallback")
+
+def query_incidents(
+    limit: int = MAX_INCIDENTS,
+    offset: int = 0,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    q: Optional[str] = None,
+) -> tuple[list[dict], int, str]:
+    """
+    Retrieve incidents newest-first from PostgreSQL with optional filters
+    and bounded pagination.
+
+    Returns (incidents, total_matching_count, storage_mode).
+    Falls back to in-memory records if PostgreSQL is unreachable.
+    """
+    clamped_limit, safe_offset = validate_incident_pagination(
+        limit, offset, strict_limit=False
+    )
+    filters, _ = _normalize_incident_query_filters(
+        status=status,
+        severity=severity,
+        start_time=start_time,
+        end_time=end_time,
+        q=q,
+    )
+    return _execute_incident_query(
+        clamped_limit=clamped_limit,
+        safe_offset=safe_offset,
+        filters=filters,
+    )
+
+
+def query_incidents_page(
+    limit: int = MAX_INCIDENTS,
+    offset: int = 0,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    q: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Return a paginated incident query envelope including `has_more`, `max_offset`,
+    and normalized applied filters while preserving backward-compatible keys.
+    """
+    safe_limit, safe_offset = validate_incident_pagination(
+        limit, offset, strict_limit=True
+    )
+    filters, applied_filters = _normalize_incident_query_filters(
+        status=status,
+        severity=severity,
+        start_time=start_time,
+        end_time=end_time,
+        q=q,
+    )
+    incidents, total_count, storage_mode = _execute_incident_query(
+        clamped_limit=safe_limit,
+        safe_offset=safe_offset,
+        filters=filters,
+    )
+    return {
+        "incident_count": len(incidents),
+        "total_count": total_count,
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(incidents)) < total_count,
+        "max_limit": MAX_INCIDENTS,
+        "max_offset": MAX_INCIDENT_QUERY_OFFSET,
+        "max_capacity": MAX_INCIDENTS,
+        "storage_mode": storage_mode,
+        "filters": applied_filters,
+        "explanation_disclaimer": EXPLANATION_DISCLAIMER,
+        "incidents": incidents,
+    }
+
+
+def get_incident_summary(
+    *,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    q: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Strictly read-only incident summary aggregation across SQL and `memory_fallback`.
+    Never creates/updates incidents, modifies events, or initializes/migrates tables.
+    """
+    filters, applied_filters = _normalize_incident_query_filters(
+        status=status,
+        severity=severity,
+        start_time=start_time,
+        end_time=end_time,
+        q=q,
+    )
+
+    status_counts: dict[str, int] = {st: 0 for st in VALID_STATUSES}
+    severity_counts: dict[str, int] = {sev: 0 for sev in VALID_SEVERITIES}
+
+    if _tables_initialized:
+        try:
+            conditions = _build_sql_incident_conditions(filters)
+            with _SessionLocal() as session:
+                triaged_expr = func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                (
+                                    func.coalesce(
+                                        func.length(func.trim(AiopsIncident.rca_summary)),
+                                        0,
+                                    )
+                                    > 0
+                                )
+                                | (
+                                    func.coalesce(
+                                        func.length(func.trim(AiopsIncident.response_action)),
+                                        0,
+                                    )
+                                    > 0
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("triaged_count")
+
+                agg_stmt = select(
+                    func.count().label("total_incidents"),
+                    triaged_expr,
+                ).select_from(AiopsIncident)
+                if conditions:
+                    agg_stmt = agg_stmt.where(*conditions)
+                agg_row = session.execute(agg_stmt).one()
+
+                st_stmt = select(
+                    AiopsIncident.status,
+                    func.count().label("cnt"),
+                ).select_from(AiopsIncident)
+                if conditions:
+                    st_stmt = st_stmt.where(*conditions)
+                for st_name, st_cnt in session.execute(st_stmt.group_by(AiopsIncident.status)).all():
+                    if st_name in status_counts:
+                        status_counts[st_name] = int(st_cnt)
+
+                sev_stmt = select(
+                    AiopsIncident.severity,
+                    func.count().label("cnt"),
+                ).select_from(AiopsIncident)
+                if conditions:
+                    sev_stmt = sev_stmt.where(*conditions)
+                for sev_name, sev_cnt in session.execute(sev_stmt.group_by(AiopsIncident.severity)).all():
+                    if sev_name in severity_counts:
+                        severity_counts[sev_name] = int(sev_cnt)
+
+                return {
+                    "service": "ecommerce-aiops",
+                    "total_incidents": int(agg_row.total_incidents or 0),
+                    "status_counts": status_counts,
+                    "severity_counts": severity_counts,
+                    "triaged_count": int(agg_row.triaged_count or 0),
+                    "filters": applied_filters,
+                    "storage_mode": "postgresql",
+                }
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Failed to aggregate incident summary in database; using in-memory fallback",
+                extra={
+                    "event": "incident_summary_db_error",
+                    "context": {"error_type": type(exc).__name__},
+                },
+            )
+
+    with _fallback_lock:
+        snapshot = list(_fallback_history)
+
+    matched = [r for r in snapshot if _matches_fallback_incident(r, filters)]
+    triaged_count = 0
+    for rec in matched:
+        st_val = rec.get("status")
+        if st_val in status_counts:
+            status_counts[st_val] += 1
+        sev_val = rec.get("severity")
+        if sev_val in severity_counts:
+            severity_counts[sev_val] += 1
+        has_rca = isinstance(rec.get("rca_summary"), str) and bool(rec["rca_summary"].strip())
+        has_act = isinstance(rec.get("response_action"), str) and bool(rec["response_action"].strip())
+        if has_rca or has_act:
+            triaged_count += 1
+
+    return {
+        "service": "ecommerce-aiops",
+        "total_incidents": len(matched),
+        "status_counts": status_counts,
+        "severity_counts": severity_counts,
+        "triaged_count": triaged_count,
+        "filters": applied_filters,
+        "storage_mode": "memory_fallback",
+    }
 
 
 def get_incident_history(limit: int = MAX_INCIDENTS) -> list[dict]:
@@ -586,7 +1293,8 @@ def get_incident_history(limit: int = MAX_INCIDENTS) -> list[dict]:
 
 def get_incident_by_id(incident_id: str) -> dict:
     """
-    Fetch a single persistent incident by `incident_id` including its audit events.
+    Fetch a single persistent incident by `incident_id` including its audit events,
+    optional `request_id`, and deterministic read-only advisory guidance.
     """
     valid_id = validate_incident_id(incident_id)
 
@@ -605,7 +1313,23 @@ def get_incident_by_id(incident_id: str) -> dict:
             )
             if row is None:
                 raise IncidentNotFoundError(f"Incident '{valid_id}' not found.")
-            return _serialize_incident(row, include_events=True)
+
+            req_map = _load_incident_request_ids(session, [row.incident_id])
+            payload = _serialize_incident(
+                row,
+                include_events=True,
+                request_id=req_map.get(row.incident_id),
+            )
+            corr_logs = _load_bounded_correlated_logs_for_guidance(
+                session,
+                row.incident_id,
+                limit=DEFAULT_ADVISORY_CORRELATED_LOGS_LIMIT,
+            )
+            payload["advisory_guidance"] = build_advisory_triage_guidance(
+                payload,
+                correlated_logs=corr_logs,
+            )
+            return payload
     except (IncidentNotFoundError, InvalidIncidentIdError):
         raise
     except SQLAlchemyError as exc:
@@ -692,8 +1416,12 @@ def update_incident_status(
                 )
                 .scalar_one()
             )
-
-            return _serialize_incident(updated, include_events=True)
+            req_map = _load_incident_request_ids(session, [updated.incident_id])
+            return _serialize_incident(
+                updated,
+                include_events=True,
+                request_id=req_map.get(updated.incident_id),
+            )
 
     except (
         InvalidIncidentIdError,
@@ -716,6 +1444,166 @@ def update_incident_status(
             },
         )
         raise IncidentDatabaseError(f"Database error updating incident: {type(exc).__name__}") from exc
+
+
+def update_incident_triage(
+    incident_id: str,
+    *,
+    rca_summary: Any = _UNSET,
+    response_action: Any = _UNSET,
+    operator_note: Optional[str] = None,
+    actor_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> dict:
+    """
+    Persistently update an incident's `rca_summary` and/or `response_action`
+    using partial-update semantics (`_UNSET` preserves existing value, `None`
+    or empty string clears the field) and record a `triage_updated` event
+    without altering `status`. Fails closed when PostgreSQL is unavailable.
+    """
+    valid_id = validate_incident_id(incident_id)
+
+    has_rca = rca_summary is not _UNSET
+    has_action = response_action is not _UNSET
+    if not has_rca and not has_action:
+        raise InvalidTriageUpdateError(
+            "At least one of 'rca_summary' or 'response_action' must be provided."
+        )
+
+    norm_rca = (
+        _normalize_optional_triage_field(
+            rca_summary,
+            field_name="rca_summary",
+            max_length=MAX_TRIAGE_SUMMARY_LENGTH,
+        )
+        if has_rca
+        else _UNSET
+    )
+    norm_action = (
+        _normalize_optional_triage_field(
+            response_action,
+            field_name="response_action",
+            max_length=MAX_RESPONSE_ACTION_LENGTH,
+        )
+        if has_action
+        else _UNSET
+    )
+    clean_note = _normalize_operator_note(operator_note)
+
+    if actor_id is not None and not isinstance(actor_id, str):
+        raise InvalidTriageUpdateError("actor_id must be a string or null.")
+    if actor_role is not None and not isinstance(actor_role, str):
+        raise InvalidTriageUpdateError("actor_role must be a string or null.")
+    if isinstance(actor_id, str):
+        _reject_nul_bytes(actor_id, "actor_id")
+    if isinstance(actor_role, str):
+        _reject_nul_bytes(actor_role, "actor_role")
+
+    clean_actor_id = actor_id.strip()[:64] if isinstance(actor_id, str) and actor_id.strip() else None
+    clean_actor_role = actor_role.strip()[:24] if isinstance(actor_role, str) and actor_role.strip() else None
+
+    if not _ensure_tables_ready():
+        raise IncidentDatabaseError("Persistent incident store is unavailable.")
+
+    try:
+        with _SessionLocal() as session:
+            row = (
+                session.execute(
+                    select(AiopsIncident)
+                    .where(AiopsIncident.incident_id == valid_id)
+                    .with_for_update()
+                )
+                .scalar_one_or_none()
+            )
+            if row is None:
+                raise IncidentNotFoundError(f"Incident '{valid_id}' not found.")
+
+            current_status = row.status
+            changed_parts: list[str] = []
+            if has_rca:
+                row.rca_summary = norm_rca
+                changed_parts.append(
+                    "rca_summary cleared" if norm_rca is None else "rca_summary updated"
+                )
+            if has_action:
+                row.response_action = norm_action
+                changed_parts.append(
+                    "response_action cleared"
+                    if norm_action is None
+                    else "response_action updated"
+                )
+
+            now_dt = datetime.now(timezone.utc)
+            row.updated_at = now_dt
+
+            summary_desc = f"Triage notes updated ({'; '.join(changed_parts)})."
+            event_desc = (
+                f"{summary_desc} Note: {clean_note}"
+                if clean_note
+                else summary_desc
+            )
+
+            event_row = AiopsIncidentEvent(
+                event_id=_generate_event_id(),
+                incident_id=row.incident_id,
+                event_type="triage_updated",
+                previous_status=current_status,
+                new_status=current_status,
+                event_timestamp=now_dt,
+                description=event_desc,
+                actor_id=clean_actor_id,
+                actor_role=clean_actor_role,
+            )
+            session.add(event_row)
+            session.commit()
+
+            updated = (
+                session.execute(
+                    select(AiopsIncident)
+                    .options(selectinload(AiopsIncident.events))
+                    .where(AiopsIncident.incident_id == valid_id)
+                    .execution_options(populate_existing=True)
+                )
+                .scalar_one()
+            )
+            req_map = _load_incident_request_ids(session, [updated.incident_id])
+            payload = _serialize_incident(
+                updated,
+                include_events=True,
+                request_id=req_map.get(updated.incident_id),
+            )
+            corr_logs = _load_bounded_correlated_logs_for_guidance(
+                session,
+                updated.incident_id,
+                limit=DEFAULT_ADVISORY_CORRELATED_LOGS_LIMIT,
+            )
+            payload["advisory_guidance"] = build_advisory_triage_guidance(
+                payload,
+                correlated_logs=corr_logs,
+            )
+            return payload
+
+    except (
+        InvalidIncidentIdError,
+        InvalidTriageUpdateError,
+        IncidentNotFoundError,
+        ValueError,
+    ):
+        raise
+    except SQLAlchemyError as exc:
+        logger.error(
+            "AIOps: Database error updating incident triage notes",
+            extra={
+                "event": "incident_db_triage_update_error",
+                "context": {
+                    "incident_id": valid_id,
+                    "error_type": type(exc).__name__,
+                },
+            },
+        )
+        raise IncidentDatabaseError(
+            f"Database error updating incident triage: {type(exc).__name__}"
+        ) from exc
 
 
 def get_incident_count() -> int:
