@@ -740,13 +740,16 @@ async def aiops_incidents(
     start_time: Optional[str] = Query(default=None, max_length=64),
     end_time: Optional[str] = Query(default=None, max_length=64),
     q: Optional[str] = Query(default=None, max_length=MAX_INCIDENT_SEARCH_LENGTH),
+    sort_by: str = Query(default="timestamp_utc"),
+    include_priority: bool = Query(default=False),
     _principal: Optional[AuthenticatedPrincipal] = Depends(
         require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
     ),
 ):
     """
-    Retrieve persistent incident history (newest first) with optional status,
-    severity, time-window, and keyword filtering plus bounded pagination.
+    Retrieve persistent incident history (newest first by default) with optional
+    status, severity, time-window, keyword filtering, bounded pagination, and
+    optional explainable priority scoring/sorting.
 
     Preserves all response keys expected by existing dashboard callers.
     """
@@ -760,6 +763,8 @@ async def aiops_incidents(
             start_time=start_time,
             end_time=end_time,
             q=q,
+            sort_by=sort_by,
+            include_priority=include_priority,
         )
     except (InvalidIncidentStatusError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -22,6 +22,7 @@ Responsibilities
 
 from __future__ import annotations
 
+import math
 import re
 import statistics
 import threading
@@ -59,6 +60,9 @@ MAX_INCIDENTS: int = 100
 MAX_INCIDENT_QUERY_OFFSET: int = 10000
 MAX_INCIDENT_SEARCH_LENGTH: int = 256
 MAX_INCIDENT_PATH_LENGTH: int = 255
+MAX_PRIORITY_CANDIDATES: int = 500
+RECURRENCE_WINDOW_HOURS: int = 24
+VALID_INCIDENT_SORT_BY: tuple[str, ...] = ("timestamp_utc", "priority")
 DEFAULT_ANALYTICS_ENDPOINT_LIMIT: int = 10
 MAX_ANALYTICS_ENDPOINT_LIMIT: int = 50
 VALID_ANALYTICS_GRANULARITIES: tuple[str, ...] = ("auto", "hour", "day")
@@ -1079,6 +1083,602 @@ def build_advisory_triage_guidance(
 
 
 # ---------------------------------------------------------------------------
+# Explainable Priority Scoring & Bounded Enrichment (Stage 3.3.4.1B)
+# ---------------------------------------------------------------------------
+
+_PRIORITY_SEVERITY_WEIGHTS: dict[str, int] = {
+    "Critical": 30,
+    "High": 22,
+    "Medium": 14,
+    "Low": 6,
+}
+
+_PRIORITY_STATUS_WEIGHTS: dict[str, int] = {
+    "Open": 24,
+    "Acknowledged": 12,
+    "Resolved": 0,
+}
+
+
+def validate_incident_sort_by(sort_by: Optional[str]) -> str:
+    """Validate optional incident sort_by parameter against explicit allowlist."""
+    if sort_by is None:
+        return "timestamp_utc"
+    if not isinstance(sort_by, str):
+        raise ValueError(
+            f"Invalid sort_by. Allowed values: {', '.join(VALID_INCIDENT_SORT_BY)}."
+        )
+    _reject_nul_bytes(sort_by, "sort_by")
+    cleaned = sort_by.strip().lower()
+    if not cleaned:
+        return "timestamp_utc"
+    if cleaned not in VALID_INCIDENT_SORT_BY:
+        raise ValueError(
+            f"Invalid sort_by '{cleaned}'. Allowed values: {', '.join(VALID_INCIDENT_SORT_BY)}."
+        )
+    return cleaned
+
+
+def _parse_optional_strict_utc_dt(value: Any) -> Optional[datetime]:
+    """
+    Strictly parse a datetime or ISO-8601 timestamp string into UTC.
+    Returns None when missing or malformed (never falls back to now() or updated_at).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return (
+            value.replace(tzinfo=timezone.utc)
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc)
+        )
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        return parse_iso_utc_timestamp(cleaned, param_name="timestamp_utc")
+    except ValueError:
+        return None
+
+
+def _priority_tier_for_score(score: int) -> str:
+    if score >= 80:
+        return "P1"
+    if score >= 55:
+        return "P2"
+    if score >= 30:
+        return "P3"
+    return "P4"
+
+
+def compute_incident_priority(
+    incident: dict[str, Any],
+    *,
+    endpoint_24h_count: Optional[int] = None,
+    correlated_service_count: Optional[int] = None,
+    now_utc: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Compute a deterministic, strictly advisory 0-100 operational attention score
+    and tier (P1-P4) for an incident without mutating severity or status.
+
+    Missing or invalid evidence is tracked explicitly in `evidence_missing`
+    rather than substituting arbitrary defaults or treating unknown scope as zero risk.
+    """
+    if not isinstance(incident, dict):
+        raise ValueError("incident must be a dictionary.")
+
+    ref_now = (
+        _normalize_utc_dt(now_utc)
+        if now_utc is not None
+        else datetime.now(timezone.utc)
+    )
+
+    priority_factors: list[dict[str, Any]] = []
+    priority_reasons: list[str] = []
+    evidence_available: list[str] = []
+    evidence_missing: list[str] = []
+    raw_score = 0
+
+    def _record_factor(
+        *,
+        factor: str,
+        points: int,
+        max_points: int,
+        status: str,
+        raw_value: Any,
+        detail: str,
+        evidence_key: Optional[str] = None,
+    ) -> None:
+        priority_factors.append(
+            {
+                "factor": factor,
+                "points": points,
+                "max_points": max_points,
+                "status": status,
+                "raw_value": raw_value,
+                "detail": detail,
+            }
+        )
+        priority_reasons.append(detail)
+        if evidence_key:
+            if status == "missing":
+                evidence_missing.append(evidence_key)
+            else:
+                evidence_available.append(evidence_key)
+
+    # 1. Incident severity (0-30)
+    raw_sev = incident.get("severity")
+    cleaned_sev = raw_sev.strip() if isinstance(raw_sev, str) else ""
+    if cleaned_sev in _PRIORITY_SEVERITY_WEIGHTS:
+        sev_pts = _PRIORITY_SEVERITY_WEIGHTS[cleaned_sev]
+        raw_score += sev_pts
+        _record_factor(
+            factor="severity",
+            points=sev_pts,
+            max_points=30,
+            status="measured",
+            raw_value=cleaned_sev,
+            detail=f"{cleaned_sev} incident severity (+{sev_pts})",
+            evidence_key="severity",
+        )
+    else:
+        _record_factor(
+            factor="severity",
+            points=0,
+            max_points=30,
+            status="missing",
+            raw_value=None,
+            detail="Severity unavailable or invalid; severity risk unmeasured (+0)",
+            evidence_key="severity",
+        )
+
+    # 2. Lifecycle status (0-24)
+    raw_status = incident.get("status")
+    cleaned_status = raw_status.strip() if isinstance(raw_status, str) else ""
+    is_resolved = cleaned_status == "Resolved"
+    is_unresolved = cleaned_status in ("Open", "Acknowledged")
+    if cleaned_status in _PRIORITY_STATUS_WEIGHTS:
+        st_pts = _PRIORITY_STATUS_WEIGHTS[cleaned_status]
+        raw_score += st_pts
+        if cleaned_status == "Open":
+            st_detail = "Open lifecycle status requiring triage (+24)"
+        elif cleaned_status == "Acknowledged":
+            st_detail = "Acknowledged lifecycle status under investigation (+12)"
+        else:
+            st_detail = "Resolved lifecycle status (+0)"
+        _record_factor(
+            factor="lifecycle_status",
+            points=st_pts,
+            max_points=24,
+            status="measured",
+            raw_value=cleaned_status,
+            detail=st_detail,
+            evidence_key="lifecycle_status",
+        )
+    else:
+        _record_factor(
+            factor="lifecycle_status",
+            points=0,
+            max_points=24,
+            status="missing",
+            raw_value=None,
+            detail="Lifecycle status unavailable or invalid (+0)",
+            evidence_key="lifecycle_status",
+        )
+
+    # 3. Reconstruction error relative to threshold (0-14)
+    raw_err = incident.get("reconstruction_error")
+    raw_thresh = incident.get("threshold")
+    err_valid = (
+        not isinstance(raw_err, bool)
+        and isinstance(raw_err, (int, float))
+        and math.isfinite(float(raw_err))
+        and float(raw_err) >= 0.0
+    )
+    thresh_valid = (
+        not isinstance(raw_thresh, bool)
+        and isinstance(raw_thresh, (int, float))
+        and math.isfinite(float(raw_thresh))
+        and float(raw_thresh) > 0.0
+    )
+    if err_valid and thresh_valid:
+        ratio = float(raw_err) / float(raw_thresh)
+        if ratio < 1.0:
+            ratio_pts = 0
+            ratio_detail = f"Reconstruction error {ratio:.2f}x below threshold (+0)"
+        else:
+            ratio_pts = min(14, max(0, int(round(4.5 * math.log2(ratio)))))
+            ratio_detail = f"Reconstruction error {ratio:.2f}x threshold (+{ratio_pts})"
+        raw_score += ratio_pts
+        _record_factor(
+            factor="anomaly_ratio",
+            points=ratio_pts,
+            max_points=14,
+            status="measured",
+            raw_value=round(ratio, 4),
+            detail=ratio_detail,
+            evidence_key="anomaly_ratio",
+        )
+    else:
+        _record_factor(
+            factor="anomaly_ratio",
+            points=0,
+            max_points=14,
+            status="missing",
+            raw_value=None,
+            detail="Model reconstruction error or positive threshold unavailable (+0)",
+            evidence_key="anomaly_ratio",
+        )
+
+    # 4. Triage documentation gap (0-10; distinguishes empty vs missing/invalid keys, never exposes text)
+    has_rca_key = "rca_summary" in incident
+    has_action_key = "response_action" in incident
+    rca_val = incident.get("rca_summary")
+    action_val = incident.get("response_action")
+    triage_fields_valid = (
+        has_rca_key
+        and has_action_key
+        and (rca_val is None or isinstance(rca_val, str))
+        and (action_val is None or isinstance(action_val, str))
+    )
+
+    if is_resolved:
+        _record_factor(
+            factor="triage_gap",
+            points=0,
+            max_points=10,
+            status="not_applicable" if triage_fields_valid else "missing",
+            raw_value="not_applicable" if triage_fields_valid else None,
+            detail=(
+                "Triage documentation gap not applicable to Resolved incident (+0)"
+                if triage_fields_valid
+                else "Triage documentation fields unavailable or invalid (+0)"
+            ),
+            evidence_key="triage_gap",
+        )
+    elif not triage_fields_valid or not is_unresolved:
+        _record_factor(
+            factor="triage_gap",
+            points=0,
+            max_points=10,
+            status="missing",
+            raw_value=None,
+            detail="Triage documentation state unavailable or invalid (+0)",
+            evidence_key="triage_gap",
+        )
+    else:
+        has_rca = isinstance(rca_val, str) and bool(rca_val.strip())
+        has_action = isinstance(action_val, str) and bool(action_val.strip())
+        if not has_rca and not has_action:
+            triage_pts = 10
+            triage_state = "none"
+            triage_detail = "Untriaged incident: neither RCA summary nor response action documented (+10)"
+        elif has_rca and has_action:
+            triage_pts = 0
+            triage_state = "complete"
+            triage_detail = "RCA summary and response action documented (+0)"
+        else:
+            triage_pts = 5
+            triage_state = "partial"
+            triage_detail = "Partially triaged incident: one of RCA summary or response action documented (+5)"
+        raw_score += triage_pts
+        _record_factor(
+            factor="triage_gap",
+            points=triage_pts,
+            max_points=10,
+            status="measured",
+            raw_value=triage_state,
+            detail=triage_detail,
+            evidence_key="triage_gap",
+        )
+
+    # 5. Repeated endpoint involvement in trailing 24h (0-8)
+    recurrence_valid = (
+        endpoint_24h_count is not None
+        and not isinstance(endpoint_24h_count, bool)
+        and isinstance(endpoint_24h_count, int)
+        and endpoint_24h_count >= 0
+    )
+    if recurrence_valid:
+        cnt = int(endpoint_24h_count)
+        if cnt >= 10:
+            rec_pts = 8
+        elif cnt >= 4:
+            rec_pts = 6
+        elif cnt >= 2:
+            rec_pts = 3
+        else:
+            rec_pts = 0
+        raw_score += rec_pts
+        _record_factor(
+            factor="endpoint_recurrence",
+            points=rec_pts,
+            max_points=8,
+            status="measured",
+            raw_value=cnt,
+            detail=f"Repeated endpoint involvement: {cnt} incident(s) on same path in trailing 24h (+{rec_pts})",
+            evidence_key="endpoint_recurrence",
+        )
+    else:
+        _record_factor(
+            factor="endpoint_recurrence",
+            points=0,
+            max_points=8,
+            status="missing",
+            raw_value=None,
+            detail="Trailing 24h endpoint recurrence evidence unavailable (+0)",
+            evidence_key="endpoint_recurrence",
+        )
+
+    # 6. Cross-service impact (0-8; never infer single-service from missing links)
+    service_valid = (
+        correlated_service_count is not None
+        and not isinstance(correlated_service_count, bool)
+        and isinstance(correlated_service_count, int)
+        and correlated_service_count >= 1
+    )
+    if service_valid:
+        svc_cnt = int(correlated_service_count)
+        if svc_cnt >= 3:
+            svc_pts = 8
+        elif svc_cnt == 2:
+            svc_pts = 5
+        else:
+            svc_pts = 2
+        raw_score += svc_pts
+        _record_factor(
+            factor="cross_service_impact",
+            points=svc_pts,
+            max_points=8,
+            status="measured",
+            raw_value=svc_cnt,
+            detail=f"Linked cross-service telemetry spans {svc_cnt} distinct service(s) (+{svc_pts})",
+            evidence_key="cross_service_impact",
+        )
+    else:
+        _record_factor(
+            factor="cross_service_impact",
+            points=0,
+            max_points=8,
+            status="missing",
+            raw_value=None,
+            detail="Cross-service link evidence unavailable; blast radius unmeasured (+0)",
+            evidence_key="cross_service_impact",
+        )
+
+    # 7. Unresolved age using immutable timestamp_utc (0-6; never updated_at)
+    if is_resolved:
+        _record_factor(
+            factor="unresolved_age",
+            points=0,
+            max_points=6,
+            status="not_applicable",
+            raw_value="not_applicable",
+            detail="Unresolved age not applicable to Resolved incident (+0)",
+            evidence_key="unresolved_age",
+        )
+    elif not is_unresolved:
+        _record_factor(
+            factor="unresolved_age",
+            points=0,
+            max_points=6,
+            status="missing",
+            raw_value=None,
+            detail="Lifecycle status unavailable; unresolved age unmeasured (+0)",
+            evidence_key="unresolved_age",
+        )
+    else:
+        ts_dt = _parse_optional_strict_utc_dt(incident.get("timestamp_utc"))
+        if ts_dt is None:
+            _record_factor(
+                factor="unresolved_age",
+                points=0,
+                max_points=6,
+                status="missing",
+                raw_value=None,
+                detail="Incident timestamp unavailable or invalid; unresolved age unmeasured (+0)",
+                evidence_key="unresolved_age",
+            )
+        else:
+            age_seconds = (ref_now - ts_dt).total_seconds()
+            if age_seconds < 0.0:
+                _record_factor(
+                    factor="unresolved_age",
+                    points=0,
+                    max_points=6,
+                    status="missing",
+                    raw_value=None,
+                    detail="Incident timestamp is in the future relative to reference time; age unmeasured (+0)",
+                    evidence_key="unresolved_age",
+                )
+            else:
+                if age_seconds > 7 * 86400.0:
+                    age_pts = 6
+                    age_label = "over 7 days"
+                elif age_seconds >= 86400.0:
+                    age_pts = 4
+                    age_label = "1-7 days"
+                elif age_seconds >= 3600.0:
+                    age_pts = 3
+                    age_label = "1-24 hours"
+                else:
+                    age_pts = 1
+                    age_label = "under 1 hour"
+                raw_score += age_pts
+                _record_factor(
+                    factor="unresolved_age",
+                    points=age_pts,
+                    max_points=6,
+                    status="measured",
+                    raw_value=round(age_seconds, 2),
+                    detail=f"Unresolved incident age ({age_label}) (+{age_pts})",
+                    evidence_key="unresolved_age",
+                )
+
+    bounded_raw = max(0, min(100, int(raw_score)))
+    if is_resolved:
+        final_score = max(0, min(18, int(round(bounded_raw * 0.20))))
+        delta = final_score - bounded_raw
+        _record_factor(
+            factor="resolved_dampening",
+            points=delta,
+            max_points=0,
+            status="applied",
+            raw_value=bounded_raw,
+            detail=(
+                f"Resolved lifecycle dampening applied "
+                f"(min(18, round({bounded_raw} * 0.20)) = {final_score})"
+            ),
+            evidence_key=None,
+        )
+    else:
+        final_score = bounded_raw
+
+    return {
+        "advisory_only": True,
+        "priority_score": final_score,
+        "priority_tier": _priority_tier_for_score(final_score),
+        "priority_factors": priority_factors,
+        "priority_reasons": priority_reasons,
+        "evidence_available": evidence_available,
+        "evidence_missing": evidence_missing,
+    }
+
+
+def _load_priority_enrichment_sql(
+    session: Any,
+    incidents: Sequence[dict[str, Any]],
+    *,
+    now_utc: datetime,
+) -> tuple[dict[str, int], dict[str, Optional[int]]]:
+    """
+    Bulk-load trailing 24h endpoint recurrence counts and distinct linked service
+    counts for a bounded candidate slice without N+1 queries.
+    """
+    if not incidents:
+        return {}, {}
+
+    distinct_paths = sorted(
+        {
+            str(inc["path"])
+            for inc in incidents
+            if isinstance(inc.get("path"), str) and inc["path"]
+        }
+    )
+    incident_ids = [
+        str(inc["incident_id"])
+        for inc in incidents
+        if isinstance(inc.get("incident_id"), str) and inc["incident_id"]
+    ]
+
+    path_counts_24h: dict[str, int] = {p: 0 for p in distinct_paths}
+    ref_now = _normalize_utc_dt(now_utc)
+    if distinct_paths:
+        cutoff_24h = ref_now - timedelta(hours=RECURRENCE_WINDOW_HOURS)
+        path_rows = session.execute(
+            select(AiopsIncident.path, func.count().label("cnt"))
+            .where(
+                AiopsIncident.path.in_(distinct_paths),
+                AiopsIncident.timestamp_utc >= cutoff_24h,
+                AiopsIncident.timestamp_utc <= ref_now,
+            )
+            .group_by(AiopsIncident.path)
+        ).all()
+        for ep_path, cnt in path_rows:
+            path_counts_24h[str(ep_path)] = int(cnt or 0)
+
+    services_by_incident: dict[str, set[str]] = {iid: set() for iid in incident_ids}
+    if incident_ids:
+        link_rows = session.execute(
+            select(AiopsIncidentLogLink.incident_id, AiopsLog.service)
+            .join(AiopsLog, AiopsIncidentLogLink.log_id == AiopsLog.log_id)
+            .where(AiopsIncidentLogLink.incident_id.in_(incident_ids))
+            .distinct()
+        ).all()
+        for iid, svc in link_rows:
+            if isinstance(svc, str) and svc.strip():
+                services_by_incident.setdefault(str(iid), set()).add(svc.strip())
+
+        req_rows = session.execute(
+            select(AiopsIncidentRequest.incident_id, AiopsLog.service)
+            .join(AiopsLog, AiopsIncidentRequest.request_id == AiopsLog.request_id)
+            .where(AiopsIncidentRequest.incident_id.in_(incident_ids))
+            .distinct()
+        ).all()
+        for iid, svc in req_rows:
+            if isinstance(svc, str) and svc.strip():
+                services_by_incident.setdefault(str(iid), set()).add(svc.strip())
+
+    service_counts: dict[str, Optional[int]] = {
+        iid: (len(svcs) if len(svcs) > 0 else None)
+        for iid, svcs in services_by_incident.items()
+    }
+    return path_counts_24h, service_counts
+
+
+def _load_priority_enrichment_fallback(
+    snapshot: Sequence[dict[str, Any]],
+    candidates: Sequence[dict[str, Any]],
+    *,
+    now_utc: datetime,
+) -> tuple[dict[str, int], dict[str, Optional[int]]]:
+    """
+    Compute trailing 24h path recurrence from the retained fallback buffer without
+    fabricating cross-service counts unavailable in memory_fallback.
+    """
+    ref_now = _normalize_utc_dt(now_utc)
+    cutoff_24h = ref_now - timedelta(hours=RECURRENCE_WINDOW_HOURS)
+    path_counts_24h: dict[str, int] = {}
+    for rec in snapshot:
+        ep_path = rec.get("path")
+        if not isinstance(ep_path, str) or not ep_path:
+            continue
+        rec_dt = _parse_optional_strict_utc_dt(rec.get("timestamp_utc"))
+        if rec_dt is not None and cutoff_24h <= rec_dt <= ref_now:
+            path_counts_24h[ep_path] = path_counts_24h.get(ep_path, 0) + 1
+
+    service_counts: dict[str, Optional[int]] = {}
+    for cand in candidates:
+        iid = cand.get("incident_id")
+        if isinstance(iid, str) and iid:
+            service_counts[iid] = None
+    return path_counts_24h, service_counts
+
+
+def _attach_priority_scores(
+    incidents: Sequence[dict[str, Any]],
+    *,
+    path_counts_24h: dict[str, int],
+    service_counts: dict[str, Optional[int]],
+    now_utc: datetime,
+) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for inc in incidents:
+        item = dict(inc)
+        ep_path = item.get("path")
+        iid = item.get("incident_id")
+        ep_count = path_counts_24h.get(ep_path, 0) if isinstance(ep_path, str) and ep_path else None
+        svc_count = service_counts.get(iid) if isinstance(iid, str) and iid else None
+        item["priority"] = compute_incident_priority(
+            item,
+            endpoint_24h_count=ep_count,
+            correlated_service_count=svc_count,
+            now_utc=now_utc,
+        )
+        enriched.append(item)
+    return enriched
+
+
+def _priority_sort_key(entry: tuple[dict[str, Any], float, int, str]) -> tuple[int, float, int, str]:
+    inc_dict, ts_epoch, row_id, inc_id = entry
+    score = int(inc_dict["priority"]["priority_score"])
+    return (score, ts_epoch, row_id, inc_id)
+
+
+# ---------------------------------------------------------------------------
 # Read, Summary & Lifecycle / Triage Update Operations
 # ---------------------------------------------------------------------------
 
@@ -1143,6 +1743,232 @@ def _execute_incident_query(
     )
 
 
+def _build_priority_coverage(
+    *,
+    requested: bool,
+    evaluated: bool,
+    is_complete: bool,
+    evaluated_count: int,
+    total_matching_count: int,
+    scope: str,
+    note: str,
+) -> dict[str, Any]:
+    return {
+        "requested": requested,
+        "evaluated": evaluated,
+        "is_complete": is_complete,
+        "partial_coverage": not is_complete,
+        "evaluated_count": evaluated_count,
+        "total_matching_count": total_matching_count,
+        "max_candidates": MAX_PRIORITY_CANDIDATES,
+        "scope": scope,
+        "note": note,
+    }
+
+
+def _execute_priority_incident_query(
+    *,
+    clamped_limit: int,
+    safe_offset: int,
+    filters: dict[str, Any],
+    sort_by: str,
+) -> tuple[list[dict[str, Any]], int, bool, str, dict[str, Any]]:
+    """
+    Execute priority-enriched or bounded priority-sorted incident querying across
+    SQL and `memory_fallback`. Returns `(incidents, total_count, has_more,
+    storage_mode, priority_coverage)`.
+    """
+    now_utc = datetime.now(timezone.utc)
+    is_priority_sort = sort_by == "priority"
+
+    if _ensure_tables_ready():
+        try:
+            conditions = _build_sql_incident_conditions(filters)
+            with _SessionLocal() as session:
+                stmt = select(AiopsIncident)
+                count_stmt = select(func.count()).select_from(AiopsIncident)
+                if conditions:
+                    stmt = stmt.where(*conditions)
+                    count_stmt = count_stmt.where(*conditions)
+
+                total_count = int(session.execute(count_stmt).scalar_one())
+                ordered_stmt = stmt.order_by(
+                    AiopsIncident.timestamp_utc.desc(),
+                    AiopsIncident.id.desc(),
+                )
+                if is_priority_sort:
+                    rows = (
+                        session.execute(ordered_stmt.limit(MAX_PRIORITY_CANDIDATES))
+                        .scalars()
+                        .all()
+                    )
+                else:
+                    rows = (
+                        session.execute(
+                            ordered_stmt.offset(safe_offset).limit(clamped_limit)
+                        )
+                        .scalars()
+                        .all()
+                    )
+
+                req_map = _load_incident_request_ids(
+                    session, [r.incident_id for r in rows]
+                )
+                serialized = [
+                    _serialize_incident(r, request_id=req_map.get(r.incident_id))
+                    for r in rows
+                ]
+                path_counts_24h, service_counts = _load_priority_enrichment_sql(
+                    session, serialized, now_utc=now_utc
+                )
+                enriched = _attach_priority_scores(
+                    serialized,
+                    path_counts_24h=path_counts_24h,
+                    service_counts=service_counts,
+                    now_utc=now_utc,
+                )
+
+                if is_priority_sort:
+                    sortable: list[tuple[dict[str, Any], float, int, str]] = []
+                    for row_obj, inc_dict in zip(rows, enriched):
+                        ts_epoch = _normalize_utc_dt(row_obj.timestamp_utc).timestamp()
+                        sortable.append(
+                            (inc_dict, ts_epoch, int(row_obj.id), str(row_obj.incident_id))
+                        )
+                    sortable.sort(key=_priority_sort_key, reverse=True)
+                    sorted_all = [entry[0] for entry in sortable]
+                    evaluated_count = len(sorted_all)
+                    page_items = sorted_all[safe_offset : safe_offset + clamped_limit]
+                    has_more = (safe_offset + len(page_items)) < evaluated_count
+                    truncated = total_count > MAX_PRIORITY_CANDIDATES
+                    is_complete = not truncated
+                    if truncated:
+                        note = (
+                            f"Priority ranking evaluated the {MAX_PRIORITY_CANDIDATES} newest "
+                            f"matching incidents out of {total_count}; narrow filters for complete global ranking."
+                        )
+                    else:
+                        note = f"Priority ranking evaluated all {evaluated_count} matching incidents."
+                    coverage = _build_priority_coverage(
+                        requested=True,
+                        evaluated=True,
+                        is_complete=is_complete,
+                        evaluated_count=evaluated_count,
+                        total_matching_count=total_count,
+                        scope="bounded_candidates",
+                        note=note,
+                    )
+                    return (page_items, total_count, has_more, "postgresql", coverage)
+
+                evaluated_count = len(enriched)
+                has_more = (safe_offset + evaluated_count) < total_count
+                is_complete = evaluated_count == total_count
+                note = (
+                    f"Priority calculated for all {evaluated_count} matching incidents."
+                    if is_complete
+                    else (
+                        f"Priority calculated only for the {evaluated_count} displayed incident(s) "
+                        f"on this page (chronological sort active across {total_count} matching incidents)."
+                    )
+                )
+                coverage = _build_priority_coverage(
+                    requested=True,
+                    evaluated=True,
+                    is_complete=is_complete,
+                    evaluated_count=evaluated_count,
+                    total_matching_count=total_count,
+                    scope="page_only",
+                    note=note,
+                )
+                return (enriched, total_count, has_more, "postgresql", coverage)
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Failed to query priority incidents from PostgreSQL; using in-memory fallback",
+                extra={
+                    "event": "incident_db_priority_read_error",
+                    "context": {
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                    },
+                },
+            )
+
+    with _fallback_lock:
+        snapshot = list(reversed(_fallback_history))
+
+    matched = [r for r in snapshot if _matches_fallback_incident(r, filters)]
+    total_fallback = len(matched)
+
+    if is_priority_sort:
+        candidates = matched[:MAX_PRIORITY_CANDIDATES]
+        path_counts_24h, service_counts = _load_priority_enrichment_fallback(
+            snapshot, candidates, now_utc=now_utc
+        )
+        enriched = _attach_priority_scores(
+            candidates,
+            path_counts_24h=path_counts_24h,
+            service_counts=service_counts,
+            now_utc=now_utc,
+        )
+        sortable_fb: list[tuple[dict[str, Any], float, int, str]] = []
+        total_candidates = len(enriched)
+        for idx, inc_dict in enumerate(enriched):
+            ts_dt = _parse_optional_strict_utc_dt(inc_dict.get("timestamp_utc"))
+            ts_epoch = ts_dt.timestamp() if ts_dt is not None else float("-inf")
+            sortable_fb.append(
+                (
+                    inc_dict,
+                    ts_epoch,
+                    total_candidates - idx,
+                    str(inc_dict.get("incident_id") or ""),
+                )
+            )
+        sortable_fb.sort(key=_priority_sort_key, reverse=True)
+        sorted_fb = [entry[0] for entry in sortable_fb]
+        evaluated_count = len(sorted_fb)
+        page_items = sorted_fb[safe_offset : safe_offset + clamped_limit]
+        has_more = (safe_offset + len(page_items)) < evaluated_count
+        coverage = _build_priority_coverage(
+            requested=True,
+            evaluated=True,
+            is_complete=False,
+            evaluated_count=evaluated_count,
+            total_matching_count=total_fallback,
+            scope="bounded_candidates",
+            note=(
+                f"Memory fallback active: priority ranked across retained in-memory history "
+                f"(up to {MAX_INCIDENTS} incidents) without persisted cross-service log links."
+            ),
+        )
+        return (page_items, total_fallback, has_more, "memory_fallback", coverage)
+
+    page_raw = matched[safe_offset : safe_offset + clamped_limit]
+    path_counts_24h, service_counts = _load_priority_enrichment_fallback(
+        snapshot, page_raw, now_utc=now_utc
+    )
+    enriched_page = _attach_priority_scores(
+        page_raw,
+        path_counts_24h=path_counts_24h,
+        service_counts=service_counts,
+        now_utc=now_utc,
+    )
+    evaluated_count = len(enriched_page)
+    has_more = (safe_offset + evaluated_count) < total_fallback
+    coverage = _build_priority_coverage(
+        requested=True,
+        evaluated=True,
+        is_complete=False,
+        evaluated_count=evaluated_count,
+        total_matching_count=total_fallback,
+        scope="page_only",
+        note=(
+            f"Memory fallback active: priority calculated for the {evaluated_count} displayed "
+            f"incident(s) without persisted cross-service log links."
+        ),
+    )
+    return (enriched_page, total_fallback, has_more, "memory_fallback", coverage)
+
+
 def query_incidents(
     limit: int = MAX_INCIDENTS,
     offset: int = 0,
@@ -1184,14 +2010,21 @@ def query_incidents_page(
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     q: Optional[str] = None,
+    sort_by: str = "timestamp_utc",
+    include_priority: bool = False,
 ) -> dict[str, Any]:
     """
     Return a paginated incident query envelope including `has_more`, `max_offset`,
-    and normalized applied filters while preserving backward-compatible keys.
+    normalized applied filters, and optional explainable priority sorting/scoring
+    while preserving backward-compatible defaults.
     """
     safe_limit, safe_offset = validate_incident_pagination(
         limit, offset, strict_limit=True
     )
+    safe_sort_by = validate_incident_sort_by(sort_by)
+    if not isinstance(include_priority, bool):
+        raise ValueError("include_priority must be a boolean.")
+
     filters, applied_filters = _normalize_incident_query_filters(
         status=status,
         severity=severity,
@@ -1199,21 +2032,45 @@ def query_incidents_page(
         end_time=end_time,
         q=q,
     )
-    incidents, total_count, storage_mode = _execute_incident_query(
-        clamped_limit=safe_limit,
-        safe_offset=safe_offset,
-        filters=filters,
-    )
+
+    if safe_sort_by == "timestamp_utc" and not include_priority:
+        incidents, total_count, storage_mode = _execute_incident_query(
+            clamped_limit=safe_limit,
+            safe_offset=safe_offset,
+            filters=filters,
+        )
+        has_more = (safe_offset + len(incidents)) < total_count
+        priority_coverage = _build_priority_coverage(
+            requested=False,
+            evaluated=False,
+            is_complete=True,
+            evaluated_count=0,
+            total_matching_count=total_count,
+            scope="none",
+            note="Priority evaluation not requested.",
+        )
+    else:
+        incidents, total_count, has_more, storage_mode, priority_coverage = (
+            _execute_priority_incident_query(
+                clamped_limit=safe_limit,
+                safe_offset=safe_offset,
+                filters=filters,
+                sort_by=safe_sort_by,
+            )
+        )
+
     return {
         "incident_count": len(incidents),
         "total_count": total_count,
         "limit": safe_limit,
         "offset": safe_offset,
-        "has_more": (safe_offset + len(incidents)) < total_count,
+        "has_more": has_more,
         "max_limit": MAX_INCIDENTS,
         "max_offset": MAX_INCIDENT_QUERY_OFFSET,
         "max_capacity": MAX_INCIDENTS,
         "storage_mode": storage_mode,
+        "sort_by": safe_sort_by,
+        "priority_coverage": priority_coverage,
         "filters": applied_filters,
         "explanation_disclaimer": EXPLANATION_DISCLAIMER,
         "incidents": incidents,
