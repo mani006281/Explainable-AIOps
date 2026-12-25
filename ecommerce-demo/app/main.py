@@ -49,6 +49,7 @@ from app.anomaly_detection import (
 )
 
 from app.incident_store import (
+    DEFAULT_ANALYTICS_ENDPOINT_LIMIT,
     EXPLANATION_DISCLAIMER,
     IncidentDatabaseError,
     IncidentNotFoundError,
@@ -56,12 +57,15 @@ from app.incident_store import (
     InvalidIncidentStatusError,
     InvalidStatusTransitionError,
     InvalidTriageUpdateError,
+    MAX_ANALYTICS_ENDPOINT_LIMIT,
     MAX_INCIDENTS,
+    MAX_INCIDENT_PATH_LENGTH,
     MAX_INCIDENT_QUERY_OFFSET,
     MAX_INCIDENT_SEARCH_LENGTH,
     MAX_OPERATOR_NOTE_LENGTH,
     MAX_RESPONSE_ACTION_LENGTH,
     MAX_TRIAGE_SUMMARY_LENGTH,
+    get_incident_analytics,
     get_incident_by_id,
     get_incident_summary,
     init_incident_store,
@@ -791,6 +795,47 @@ async def aiops_incident_summary(
             start_time=start_time,
             end_time=end_time,
             q=q,
+        )
+    except (InvalidIncidentStatusError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IncidentDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/aiops/incidents/analytics", tags=["AIOps"])
+async def aiops_incident_analytics(
+    status: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+    path: Optional[str] = Query(default=None, max_length=MAX_INCIDENT_PATH_LENGTH),
+    start_time: Optional[str] = Query(default=None, max_length=64),
+    end_time: Optional[str] = Query(default=None, max_length=64),
+    q: Optional[str] = Query(default=None, max_length=MAX_INCIDENT_SEARCH_LENGTH),
+    granularity: str = Query(default="auto"),
+    endpoint_limit: int = Query(
+        default=DEFAULT_ANALYTICS_ENDPOINT_LIMIT,
+        ge=1,
+        le=MAX_ANALYTICS_ENDPOINT_LIMIT,
+    ),
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
+):
+    """
+    Read-only incident analytics covering overview KPIs, bounded UTC time trends,
+    top affected endpoints (`path`), lifecycle-verified resolution metrics, and
+    open/acknowledged incident aging.
+    """
+    try:
+        return await asyncio.to_thread(
+            get_incident_analytics,
+            status=status,
+            severity=severity,
+            path=path,
+            start_time=start_time,
+            end_time=end_time,
+            q=q,
+            granularity=granularity,
+            endpoint_limit=endpoint_limit,
         )
     except (InvalidIncidentStatusError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

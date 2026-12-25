@@ -23,10 +23,11 @@ Responsibilities
 from __future__ import annotations
 
 import re
+import statistics
 import threading
 import uuid
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 
 from sqlalchemy import case, func, or_, select
@@ -57,6 +58,13 @@ logger = get_logger()
 MAX_INCIDENTS: int = 100
 MAX_INCIDENT_QUERY_OFFSET: int = 10000
 MAX_INCIDENT_SEARCH_LENGTH: int = 256
+MAX_INCIDENT_PATH_LENGTH: int = 255
+DEFAULT_ANALYTICS_ENDPOINT_LIMIT: int = 10
+MAX_ANALYTICS_ENDPOINT_LIMIT: int = 50
+VALID_ANALYTICS_GRANULARITIES: tuple[str, ...] = ("auto", "hour", "day")
+MAX_HOURLY_ANALYTICS_DAYS: int = 31
+MAX_TREND_BUCKETS: int = 750
+MAX_TTR_MEASUREMENT_SAMPLES: int = 5000
 MAX_TRIAGE_SUMMARY_LENGTH: int = 2000
 MAX_RESPONSE_ACTION_LENGTH: int = 2000
 MAX_OPERATOR_NOTE_LENGTH: int = 500
@@ -628,15 +636,61 @@ def _validate_incident_search_keyword(q: Optional[str]) -> Optional[str]:
     return cleaned
 
 
+def _validate_incident_path_filter(path: Optional[str]) -> Optional[str]:
+    if path is None:
+        return None
+    if not isinstance(path, str):
+        raise ValueError("Endpoint filter 'path' must be a string.")
+    _reject_nul_bytes(path, "path")
+    cleaned = path.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_INCIDENT_PATH_LENGTH:
+        raise ValueError(
+            f"Endpoint filter 'path' must not exceed {MAX_INCIDENT_PATH_LENGTH} characters."
+        )
+    return cleaned
+
+
+def _validate_analytics_granularity(granularity: Optional[str]) -> str:
+    if granularity is None:
+        return "auto"
+    if not isinstance(granularity, str):
+        raise ValueError(
+            f"Invalid granularity. Allowed values: {', '.join(VALID_ANALYTICS_GRANULARITIES)}."
+        )
+    _reject_nul_bytes(granularity, "granularity")
+    cleaned = granularity.strip().lower()
+    if not cleaned:
+        return "auto"
+    if cleaned not in VALID_ANALYTICS_GRANULARITIES:
+        raise ValueError(
+            f"Invalid granularity '{cleaned}'. Allowed values: {', '.join(VALID_ANALYTICS_GRANULARITIES)}."
+        )
+    return cleaned
+
+
+def _validate_analytics_endpoint_limit(endpoint_limit: int) -> int:
+    if isinstance(endpoint_limit, bool) or not isinstance(endpoint_limit, int):
+        raise ValueError("endpoint_limit must be an integer.")
+    if not (1 <= endpoint_limit <= MAX_ANALYTICS_ENDPOINT_LIMIT):
+        raise ValueError(
+            f"endpoint_limit must be between 1 and {MAX_ANALYTICS_ENDPOINT_LIMIT}."
+        )
+    return endpoint_limit
+
+
 def _normalize_incident_query_filters(
     *,
     status: Optional[str] = None,
     severity: Optional[str] = None,
+    path: Optional[str] = None,
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     q: Optional[str] = None,
+    include_path_filter: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Validate and normalize incident query/summary filter arguments."""
+    """Validate and normalize incident query/summary/analytics filter arguments."""
     norm_status: Optional[str] = None
     if status is not None:
         if not isinstance(status, str):
@@ -648,6 +702,7 @@ def _normalize_incident_query_filters(
             norm_status = validate_status(status)
 
     norm_severity = _validate_severity_filter(severity)
+    norm_path = _validate_incident_path_filter(path)
     norm_q = _validate_incident_search_keyword(q)
     start_dt = parse_iso_utc_timestamp(start_time, param_name="start_time")
     end_dt = parse_iso_utc_timestamp(end_time, param_name="end_time")
@@ -658,18 +713,25 @@ def _normalize_incident_query_filters(
     normalized = {
         "status": norm_status,
         "severity": norm_severity,
+        "path": norm_path,
         "start_dt": start_dt,
         "end_dt": end_dt,
         "q": norm_q,
         "q_lower": norm_q.lower() if norm_q is not None else None,
     }
-    applied_filters = {
+    applied_filters: dict[str, Any] = {
         "status": norm_status,
         "severity": norm_severity,
-        "start_time": start_dt.isoformat() if start_dt is not None else None,
-        "end_time": end_dt.isoformat() if end_dt is not None else None,
-        "q": norm_q,
     }
+    if include_path_filter:
+        applied_filters["path"] = norm_path
+    applied_filters.update(
+        {
+            "start_time": start_dt.isoformat() if start_dt is not None else None,
+            "end_time": end_dt.isoformat() if end_dt is not None else None,
+            "q": norm_q,
+        }
+    )
     return normalized, applied_filters
 
 
@@ -705,6 +767,8 @@ def _build_sql_incident_conditions(filters: dict[str, Any]) -> list[Any]:
         conditions.append(AiopsIncident.status == filters["status"])
     if filters["severity"] is not None:
         conditions.append(AiopsIncident.severity == filters["severity"])
+    if filters.get("path") is not None:
+        conditions.append(AiopsIncident.path == filters["path"])
     if filters["start_dt"] is not None:
         conditions.append(AiopsIncident.timestamp_utc >= filters["start_dt"])
     if filters["end_dt"] is not None:
@@ -743,6 +807,8 @@ def _matches_fallback_incident(rec: dict[str, Any], filters: dict[str, Any]) -> 
     if filters["status"] is not None and rec.get("status") != filters["status"]:
         return False
     if filters["severity"] is not None and rec.get("severity") != filters["severity"]:
+        return False
+    if filters.get("path") is not None and rec.get("path") != filters["path"]:
         return False
     if filters["start_dt"] is not None or filters["end_dt"] is not None:
         rec_ts = _parse_fallback_incident_dt(rec.get("timestamp_utc"))
@@ -1279,6 +1345,674 @@ def get_incident_summary(
         "filters": applied_filters,
         "storage_mode": "memory_fallback",
     }
+
+
+def _normalize_utc_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return (
+            value.replace(tzinfo=timezone.utc)
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc)
+        )
+    parsed = parse_iso_utc_timestamp(str(value or ""), param_name="timestamp_utc")
+    if parsed is None:
+        raise ValueError("Missing or invalid UTC timestamp.")
+    return parsed
+
+
+def _resolve_analytics_granularity(
+    requested_granularity: str,
+    *,
+    start_dt: Optional[datetime],
+    end_dt: Optional[datetime],
+    observed_min_dt: Optional[datetime],
+    observed_max_dt: Optional[datetime],
+) -> str:
+    effective_start = start_dt or observed_min_dt
+    effective_end = end_dt or observed_max_dt
+
+    if requested_granularity in ("hour", "day"):
+        if requested_granularity == "hour" and start_dt is not None and end_dt is not None:
+            if (end_dt - start_dt) > timedelta(days=MAX_HOURLY_ANALYTICS_DAYS):
+                raise ValueError(
+                    f"Hourly analytics range must not exceed {MAX_HOURLY_ANALYTICS_DAYS} days."
+                )
+        return requested_granularity
+
+    if effective_start is not None and effective_end is not None:
+        span = effective_end - effective_start
+        return "hour" if span <= timedelta(hours=72) else "day"
+    return "day"
+
+
+def _compute_trend_floor_dt(
+    granularity: str,
+    *,
+    start_dt: Optional[datetime],
+    end_dt: Optional[datetime],
+    observed_max_dt: Optional[datetime],
+) -> Optional[datetime]:
+    anchor_end = end_dt or observed_max_dt
+    if anchor_end is None:
+        return start_dt
+
+    step = timedelta(hours=1) if granularity == "hour" else timedelta(days=1)
+    max_floor = anchor_end - (step * (MAX_TREND_BUCKETS - 1))
+    if granularity == "hour":
+        aligned_floor = max_floor.replace(minute=0, second=0, microsecond=0)
+    else:
+        aligned_floor = max_floor.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    if start_dt is not None:
+        return max(start_dt, aligned_floor)
+    return aligned_floor
+
+
+def _truncate_bucket_utc(dt: datetime, granularity: str) -> str:
+    utc_dt = _normalize_utc_dt(dt)
+    if granularity == "hour":
+        return utc_dt.replace(minute=0, second=0, microsecond=0).isoformat()
+    return utc_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
+def _normalize_sql_bucket_utc(raw_bucket: Any, granularity: str) -> Optional[str]:
+    if raw_bucket is None:
+        return None
+    if isinstance(raw_bucket, datetime):
+        return _truncate_bucket_utc(raw_bucket, granularity)
+    parsed = parse_iso_utc_timestamp(str(raw_bucket), param_name="bucket_utc")
+    if parsed is None:
+        return None
+    return _truncate_bucket_utc(parsed, granularity)
+
+
+def _build_sql_trend_bucket_expr(dialect_name: str, granularity: str) -> Any:
+    if dialect_name == "postgresql":
+        unit = "hour" if granularity == "hour" else "day"
+        return func.date_trunc(unit, func.timezone("UTC", AiopsIncident.timestamp_utc))
+    fmt = "%Y-%m-%dT%H:00:00+00:00" if granularity == "hour" else "%Y-%m-%dT00:00:00+00:00"
+    return func.strftime(fmt, AiopsIncident.timestamp_utc)
+
+
+def _new_empty_trend_bucket(bucket_utc: str) -> dict[str, Any]:
+    return {
+        "bucket_utc": bucket_utc,
+        "total": 0,
+        "severity_counts": {sev: 0 for sev in VALID_SEVERITIES},
+        "status_counts": {st: 0 for st in VALID_STATUSES},
+    }
+
+
+def _empty_aging_dict() -> dict[str, Any]:
+    return {
+        "unresolved_total": 0,
+        "oldest_open_age_seconds": None,
+        "under_1h": 0,
+        "h1_to_24h": 0,
+        "d1_to_7d": 0,
+        "over_7d": 0,
+    }
+
+
+def _build_analytics_payload(
+    *,
+    storage_mode: str,
+    partial_coverage: bool,
+    fallback_capacity: Optional[int],
+    granularity: str,
+    endpoint_limit: int,
+    applied_filters: dict[str, Any],
+    total_incidents: int,
+    status_counts: dict[str, int],
+    severity_counts: dict[str, int],
+    triaged_count: int,
+    trends: list[dict[str, Any]],
+    endpoints: list[dict[str, Any]],
+    resolution: dict[str, Any],
+    aging: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "service": "ecommerce-aiops",
+        "storage_mode": storage_mode,
+        "partial_coverage": partial_coverage,
+        "fallback_capacity": fallback_capacity,
+        "granularity": granularity,
+        "endpoint_limit": endpoint_limit,
+        "filters": applied_filters,
+        "overview": {
+            "total_incidents": total_incidents,
+            "open_incidents": status_counts["Open"],
+            "acknowledged_incidents": status_counts["Acknowledged"],
+            "resolved_incidents": status_counts["Resolved"],
+            "critical_high_incidents": severity_counts["Critical"] + severity_counts["High"],
+            "triaged_incidents": triaged_count,
+            "status_counts": status_counts,
+            "severity_counts": severity_counts,
+        },
+        "trends": trends,
+        "endpoints": endpoints,
+        "resolution": resolution,
+        "aging": aging,
+    }
+
+
+def get_incident_analytics(
+    *,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    path: Optional[str] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    q: Optional[str] = None,
+    granularity: str = "auto",
+    endpoint_limit: int = DEFAULT_ANALYTICS_ENDPOINT_LIMIT,
+) -> dict[str, Any]:
+    """
+    Strictly read-only incident analytics aggregation across SQL and `memory_fallback`.
+
+    Computes overview KPIs, bounded UTC time-series trends, affected endpoints (`path`),
+    lifecycle-verified time-to-resolution (from `aiops_incident_events` transitions to
+    `Resolved` only, never `updated_at`), and open/acknowledged aging buckets.
+    """
+    filters, applied_filters = _normalize_incident_query_filters(
+        status=status,
+        severity=severity,
+        path=path,
+        start_time=start_time,
+        end_time=end_time,
+        q=q,
+        include_path_filter=True,
+    )
+    requested_granularity = _validate_analytics_granularity(granularity)
+    safe_endpoint_limit = _validate_analytics_endpoint_limit(endpoint_limit)
+
+    if (
+        requested_granularity == "hour"
+        and filters["start_dt"] is not None
+        and filters["end_dt"] is not None
+        and (filters["end_dt"] - filters["start_dt"]) > timedelta(days=MAX_HOURLY_ANALYTICS_DAYS)
+    ):
+        raise ValueError(
+            f"Hourly analytics range must not exceed {MAX_HOURLY_ANALYTICS_DAYS} days."
+        )
+
+    now_utc = datetime.now(timezone.utc)
+
+    if _tables_initialized:
+        try:
+            conditions = _build_sql_incident_conditions(filters)
+            with _db_lock:
+                dialect_name = str(_active_engine.dialect.name)
+
+            with _SessionLocal() as session:
+                triaged_expr = func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                (
+                                    func.coalesce(
+                                        func.length(func.trim(AiopsIncident.rca_summary)),
+                                        0,
+                                    )
+                                    > 0
+                                )
+                                | (
+                                    func.coalesce(
+                                        func.length(func.trim(AiopsIncident.response_action)),
+                                        0,
+                                    )
+                                    > 0
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("triaged_count")
+
+                agg_stmt = select(
+                    func.count().label("total_incidents"),
+                    triaged_expr,
+                    func.min(AiopsIncident.timestamp_utc).label("min_ts"),
+                    func.max(AiopsIncident.timestamp_utc).label("max_ts"),
+                ).select_from(AiopsIncident)
+                if conditions:
+                    agg_stmt = agg_stmt.where(*conditions)
+                agg_row = session.execute(agg_stmt).one()
+
+                total_incidents = int(agg_row.total_incidents or 0)
+                triaged_count = int(agg_row.triaged_count or 0)
+                observed_min_dt = _normalize_utc_dt(agg_row.min_ts) if agg_row.min_ts is not None else None
+                observed_max_dt = _normalize_utc_dt(agg_row.max_ts) if agg_row.max_ts is not None else None
+
+                resolved_granularity = _resolve_analytics_granularity(
+                    requested_granularity,
+                    start_dt=filters["start_dt"],
+                    end_dt=filters["end_dt"],
+                    observed_min_dt=observed_min_dt,
+                    observed_max_dt=observed_max_dt,
+                )
+
+                status_counts: dict[str, int] = {st: 0 for st in VALID_STATUSES}
+                severity_counts: dict[str, int] = {sev: 0 for sev in VALID_SEVERITIES}
+
+                if total_incidents == 0:
+                    return _build_analytics_payload(
+                        storage_mode="postgresql",
+                        partial_coverage=False,
+                        fallback_capacity=None,
+                        granularity=resolved_granularity,
+                        endpoint_limit=safe_endpoint_limit,
+                        applied_filters=applied_filters,
+                        total_incidents=0,
+                        status_counts=status_counts,
+                        severity_counts=severity_counts,
+                        triaged_count=0,
+                        trends=[],
+                        endpoints=[],
+                        resolution={
+                            "available": True,
+                            "resolved_total": 0,
+                            "measured_resolved_count": 0,
+                            "unmeasured_resolved_count": 0,
+                            "avg_resolution_seconds": None,
+                            "median_resolution_seconds": None,
+                        },
+                        aging=_empty_aging_dict(),
+                    )
+
+                st_stmt = select(AiopsIncident.status, func.count().label("cnt")).select_from(AiopsIncident)
+                if conditions:
+                    st_stmt = st_stmt.where(*conditions)
+                for st_name, st_cnt in session.execute(st_stmt.group_by(AiopsIncident.status)).all():
+                    if st_name in status_counts:
+                        status_counts[st_name] = int(st_cnt)
+
+                sev_stmt = select(AiopsIncident.severity, func.count().label("cnt")).select_from(AiopsIncident)
+                if conditions:
+                    sev_stmt = sev_stmt.where(*conditions)
+                for sev_name, sev_cnt in session.execute(sev_stmt.group_by(AiopsIncident.severity)).all():
+                    if sev_name in severity_counts:
+                        severity_counts[sev_name] = int(sev_cnt)
+
+                # Trends (bounded UTC SQL GROUP BY without join multiplication)
+                trend_floor_dt = _compute_trend_floor_dt(
+                    resolved_granularity,
+                    start_dt=filters["start_dt"],
+                    end_dt=filters["end_dt"],
+                    observed_max_dt=observed_max_dt,
+                )
+                trend_conditions = list(conditions)
+                trend_window_bounded = False
+                if trend_floor_dt is not None and (
+                    filters["start_dt"] is None or trend_floor_dt > filters["start_dt"]
+                ):
+                    trend_conditions.append(AiopsIncident.timestamp_utc >= trend_floor_dt)
+                    if observed_min_dt is not None and trend_floor_dt > observed_min_dt:
+                        trend_window_bounded = True
+
+                bucket_expr = _build_sql_trend_bucket_expr(dialect_name, resolved_granularity)
+                trend_stmt = (
+                    select(
+                        bucket_expr.label("bucket_utc"),
+                        AiopsIncident.severity,
+                        AiopsIncident.status,
+                        func.count().label("cnt"),
+                    )
+                    .select_from(AiopsIncident)
+                )
+                if trend_conditions:
+                    trend_stmt = trend_stmt.where(*trend_conditions)
+                trend_rows = session.execute(
+                    trend_stmt.group_by(bucket_expr, AiopsIncident.severity, AiopsIncident.status)
+                    .order_by(bucket_expr.asc())
+                ).all()
+
+                trend_map: dict[str, dict[str, Any]] = {}
+                for raw_bucket, sev_name, st_name, raw_cnt in trend_rows:
+                    bucket_key = _normalize_sql_bucket_utc(raw_bucket, resolved_granularity)
+                    if bucket_key is None:
+                        continue
+                    bucket_entry = trend_map.get(bucket_key)
+                    if bucket_entry is None:
+                        bucket_entry = _new_empty_trend_bucket(bucket_key)
+                        trend_map[bucket_key] = bucket_entry
+                    cnt_val = int(raw_cnt or 0)
+                    bucket_entry["total"] += cnt_val
+                    if sev_name in bucket_entry["severity_counts"]:
+                        bucket_entry["severity_counts"][sev_name] += cnt_val
+                    if st_name in bucket_entry["status_counts"]:
+                        bucket_entry["status_counts"][st_name] += cnt_val
+
+                sorted_bucket_keys = sorted(trend_map.keys())
+                trend_truncated = False
+                if len(sorted_bucket_keys) > MAX_TREND_BUCKETS:
+                    sorted_bucket_keys = sorted_bucket_keys[-MAX_TREND_BUCKETS:]
+                    trend_truncated = True
+                trends = [trend_map[k] for k in sorted_bucket_keys]
+
+                # Top affected endpoints grouped by AiopsIncident.path
+                ep_total_expr = func.count().label("total")
+                ep_open_expr = func.coalesce(
+                    func.sum(case((AiopsIncident.status == "Open", 1), else_=0)), 0
+                ).label("open_count")
+                ep_crit_expr = func.coalesce(
+                    func.sum(case((AiopsIncident.severity == "Critical", 1), else_=0)), 0
+                ).label("critical_count")
+                ep_high_expr = func.coalesce(
+                    func.sum(case((AiopsIncident.severity == "High", 1), else_=0)), 0
+                ).label("high_count")
+                ep_med_expr = func.coalesce(
+                    func.sum(case((AiopsIncident.severity == "Medium", 1), else_=0)), 0
+                ).label("medium_count")
+                ep_low_expr = func.coalesce(
+                    func.sum(case((AiopsIncident.severity == "Low", 1), else_=0)), 0
+                ).label("low_count")
+
+                ep_stmt = select(
+                    AiopsIncident.path,
+                    ep_total_expr,
+                    ep_open_expr,
+                    ep_crit_expr,
+                    ep_high_expr,
+                    ep_med_expr,
+                    ep_low_expr,
+                ).select_from(AiopsIncident)
+                if conditions:
+                    ep_stmt = ep_stmt.where(*conditions)
+                ep_rows = session.execute(
+                    ep_stmt.group_by(AiopsIncident.path)
+                    .order_by(ep_total_expr.desc(), ep_open_expr.desc(), AiopsIncident.path.asc())
+                    .limit(safe_endpoint_limit)
+                ).all()
+
+                endpoints = [
+                    {
+                        "path": str(ep_path),
+                        "total": int(ep_total or 0),
+                        "open_count": int(ep_open or 0),
+                        "severity_counts": {
+                            "Low": int(low_c or 0),
+                            "Medium": int(med_c or 0),
+                            "High": int(high_c or 0),
+                            "Critical": int(crit_c or 0),
+                        },
+                    }
+                    for ep_path, ep_total, ep_open, crit_c, high_c, med_c, low_c in ep_rows
+                ]
+
+                # Lifecycle-verified Time-to-Resolution using AiopsIncidentEvent only
+                resolved_total = status_counts["Resolved"]
+                measured_resolved_count = 0
+                avg_resolution_seconds: Optional[float] = None
+                median_resolution_seconds: Optional[float] = None
+                ttr_sampled = False
+
+                if resolved_total > 0:
+                    resolved_evt_subq = (
+                        select(
+                            AiopsIncidentEvent.incident_id.label("incident_id"),
+                            func.min(AiopsIncidentEvent.event_timestamp).label("resolved_at"),
+                        )
+                        .where(
+                            AiopsIncidentEvent.event_type == "status_changed",
+                            AiopsIncidentEvent.new_status == "Resolved",
+                        )
+                        .group_by(AiopsIncidentEvent.incident_id)
+                        .subquery()
+                    )
+                    ttr_stmt = (
+                        select(
+                            AiopsIncident.timestamp_utc,
+                            resolved_evt_subq.c.resolved_at,
+                        )
+                        .select_from(AiopsIncident)
+                        .join(
+                            resolved_evt_subq,
+                            AiopsIncident.incident_id == resolved_evt_subq.c.incident_id,
+                        )
+                        .where(AiopsIncident.status == "Resolved", *conditions)
+                        .order_by(AiopsIncident.timestamp_utc.desc(), AiopsIncident.id.desc())
+                        .limit(MAX_TTR_MEASUREMENT_SAMPLES + 1)
+                    )
+                    ttr_rows = session.execute(ttr_stmt).all()
+                    if len(ttr_rows) > MAX_TTR_MEASUREMENT_SAMPLES:
+                        ttr_sampled = True
+                        ttr_rows = ttr_rows[:MAX_TTR_MEASUREMENT_SAMPLES]
+
+                    durations: list[float] = []
+                    for created_ts, resolved_ts in ttr_rows:
+                        created_dt = _normalize_utc_dt(created_ts)
+                        resolved_dt = _normalize_utc_dt(resolved_ts)
+                        delta_sec = (resolved_dt - created_dt).total_seconds()
+                        if delta_sec >= 0.0:
+                            durations.append(delta_sec)
+
+                    measured_resolved_count = len(durations)
+                    if durations:
+                        avg_resolution_seconds = round(sum(durations) / len(durations), 2)
+                        median_resolution_seconds = round(statistics.median(durations), 2)
+
+                unmeasured_resolved_count = max(0, resolved_total - measured_resolved_count)
+
+                # Open & Acknowledged incident aging
+                cut_1h = now_utc - timedelta(hours=1)
+                cut_24h = now_utc - timedelta(hours=24)
+                cut_7d = now_utc - timedelta(days=7)
+
+                aging_stmt = (
+                    select(
+                        func.count().label("unresolved_total"),
+                        func.min(AiopsIncident.timestamp_utc).label("oldest_ts"),
+                        func.coalesce(
+                            func.sum(case((AiopsIncident.timestamp_utc > cut_1h, 1), else_=0)),
+                            0,
+                        ).label("under_1h"),
+                        func.coalesce(
+                            func.sum(
+                                case(
+                                    (
+                                        (AiopsIncident.timestamp_utc <= cut_1h)
+                                        & (AiopsIncident.timestamp_utc > cut_24h),
+                                        1,
+                                    ),
+                                    else_=0,
+                                )
+                            ),
+                            0,
+                        ).label("h1_to_24h"),
+                        func.coalesce(
+                            func.sum(
+                                case(
+                                    (
+                                        (AiopsIncident.timestamp_utc <= cut_24h)
+                                        & (AiopsIncident.timestamp_utc > cut_7d),
+                                        1,
+                                    ),
+                                    else_=0,
+                                )
+                            ),
+                            0,
+                        ).label("d1_to_7d"),
+                        func.coalesce(
+                            func.sum(case((AiopsIncident.timestamp_utc <= cut_7d, 1), else_=0)),
+                            0,
+                        ).label("over_7d"),
+                    )
+                    .select_from(AiopsIncident)
+                    .where(AiopsIncident.status.in_(("Open", "Acknowledged")), *conditions)
+                )
+                aging_row = session.execute(aging_stmt).one()
+                unresolved_total = int(aging_row.unresolved_total or 0)
+                oldest_open_age_seconds: Optional[float] = None
+                if unresolved_total > 0 and aging_row.oldest_ts is not None:
+                    oldest_dt = _normalize_utc_dt(aging_row.oldest_ts)
+                    oldest_open_age_seconds = round(max(0.0, (now_utc - oldest_dt).total_seconds()), 2)
+
+                aging_dict = {
+                    "unresolved_total": unresolved_total,
+                    "oldest_open_age_seconds": oldest_open_age_seconds,
+                    "under_1h": int(aging_row.under_1h or 0),
+                    "h1_to_24h": int(aging_row.h1_to_24h or 0),
+                    "d1_to_7d": int(aging_row.d1_to_7d or 0),
+                    "over_7d": int(aging_row.over_7d or 0),
+                }
+
+                return _build_analytics_payload(
+                    storage_mode="postgresql",
+                    partial_coverage=bool(trend_truncated or trend_window_bounded or ttr_sampled),
+                    fallback_capacity=None,
+                    granularity=resolved_granularity,
+                    endpoint_limit=safe_endpoint_limit,
+                    applied_filters=applied_filters,
+                    total_incidents=total_incidents,
+                    status_counts=status_counts,
+                    severity_counts=severity_counts,
+                    triaged_count=triaged_count,
+                    trends=trends,
+                    endpoints=endpoints,
+                    resolution={
+                        "available": True,
+                        "resolved_total": resolved_total,
+                        "measured_resolved_count": measured_resolved_count,
+                        "unmeasured_resolved_count": unmeasured_resolved_count,
+                        "avg_resolution_seconds": avg_resolution_seconds,
+                        "median_resolution_seconds": median_resolution_seconds,
+                    },
+                    aging=aging_dict,
+                )
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Failed to aggregate incident analytics in database; using in-memory fallback",
+                extra={
+                    "event": "incident_analytics_db_error",
+                    "context": {"error_type": type(exc).__name__},
+                },
+            )
+
+    with _fallback_lock:
+        snapshot = list(_fallback_history)
+
+    matched = [r for r in snapshot if _matches_fallback_incident(r, filters)]
+    status_counts = {st: 0 for st in VALID_STATUSES}
+    severity_counts = {sev: 0 for sev in VALID_SEVERITIES}
+    triaged_count = 0
+
+    matched_dts: list[tuple[dict[str, Any], datetime]] = []
+    for rec in matched:
+        rec_dt = _parse_fallback_incident_dt(rec.get("timestamp_utc"))
+        matched_dts.append((rec, rec_dt))
+
+        st_val = rec.get("status")
+        if st_val in status_counts:
+            status_counts[st_val] += 1
+        sev_val = rec.get("severity")
+        if sev_val in severity_counts:
+            severity_counts[sev_val] += 1
+        has_rca = isinstance(rec.get("rca_summary"), str) and bool(rec["rca_summary"].strip())
+        has_act = isinstance(rec.get("response_action"), str) and bool(rec["response_action"].strip())
+        if has_rca or has_act:
+            triaged_count += 1
+
+    observed_min_dt = min((dt for _, dt in matched_dts), default=None)
+    observed_max_dt = max((dt for _, dt in matched_dts), default=None)
+    resolved_granularity = _resolve_analytics_granularity(
+        requested_granularity,
+        start_dt=filters["start_dt"],
+        end_dt=filters["end_dt"],
+        observed_min_dt=observed_min_dt,
+        observed_max_dt=observed_max_dt,
+    )
+
+    fb_trend_map: dict[str, dict[str, Any]] = {}
+    fb_endpoint_map: dict[str, dict[str, Any]] = {}
+    aging_dict = _empty_aging_dict()
+    oldest_unresolved_dt: Optional[datetime] = None
+
+    for rec, rec_dt in matched_dts:
+        bucket_key = _truncate_bucket_utc(rec_dt, resolved_granularity)
+        b_entry = fb_trend_map.get(bucket_key)
+        if b_entry is None:
+            b_entry = _new_empty_trend_bucket(bucket_key)
+            fb_trend_map[bucket_key] = b_entry
+        b_entry["total"] += 1
+        sev_val = rec.get("severity")
+        st_val = rec.get("status")
+        if sev_val in b_entry["severity_counts"]:
+            b_entry["severity_counts"][sev_val] += 1
+        if st_val in b_entry["status_counts"]:
+            b_entry["status_counts"][st_val] += 1
+
+        ep_path = str(rec.get("path") or "/")
+        ep_entry = fb_endpoint_map.get(ep_path)
+        if ep_entry is None:
+            ep_entry = {
+                "path": ep_path,
+                "total": 0,
+                "open_count": 0,
+                "severity_counts": {sev: 0 for sev in VALID_SEVERITIES},
+            }
+            fb_endpoint_map[ep_path] = ep_entry
+        ep_entry["total"] += 1
+        if st_val == "Open":
+            ep_entry["open_count"] += 1
+        if sev_val in ep_entry["severity_counts"]:
+            ep_entry["severity_counts"][sev_val] += 1
+
+        if st_val in ("Open", "Acknowledged"):
+            aging_dict["unresolved_total"] += 1
+            if oldest_unresolved_dt is None or rec_dt < oldest_unresolved_dt:
+                oldest_unresolved_dt = rec_dt
+            age_sec = max(0.0, (now_utc - rec_dt).total_seconds())
+            if age_sec < 3600.0:
+                aging_dict["under_1h"] += 1
+            elif age_sec < 86400.0:
+                aging_dict["h1_to_24h"] += 1
+            elif age_sec < 604800.0:
+                aging_dict["d1_to_7d"] += 1
+            else:
+                aging_dict["over_7d"] += 1
+
+    if oldest_unresolved_dt is not None:
+        aging_dict["oldest_open_age_seconds"] = round(
+            max(0.0, (now_utc - oldest_unresolved_dt).total_seconds()), 2
+        )
+
+    sorted_fb_buckets = sorted(fb_trend_map.keys())
+    if len(sorted_fb_buckets) > MAX_TREND_BUCKETS:
+        sorted_fb_buckets = sorted_fb_buckets[-MAX_TREND_BUCKETS:]
+    fb_trends = [fb_trend_map[k] for k in sorted_fb_buckets]
+
+    fb_endpoints = sorted(
+        fb_endpoint_map.values(),
+        key=lambda item: (-item["total"], -item["open_count"], item["path"]),
+    )[:safe_endpoint_limit]
+
+    resolved_total_fb = status_counts["Resolved"]
+    return _build_analytics_payload(
+        storage_mode="memory_fallback",
+        partial_coverage=True,
+        fallback_capacity=MAX_INCIDENTS,
+        granularity=resolved_granularity,
+        endpoint_limit=safe_endpoint_limit,
+        applied_filters=applied_filters,
+        total_incidents=len(matched),
+        status_counts=status_counts,
+        severity_counts=severity_counts,
+        triaged_count=triaged_count,
+        trends=fb_trends,
+        endpoints=fb_endpoints,
+        resolution={
+            "available": False,
+            "resolved_total": resolved_total_fb,
+            "measured_resolved_count": 0,
+            "unmeasured_resolved_count": resolved_total_fb,
+            "avg_resolution_seconds": None,
+            "median_resolution_seconds": None,
+        },
+        aging=aging_dict,
+    )
 
 
 def get_incident_history(limit: int = MAX_INCIDENTS) -> list[dict]:

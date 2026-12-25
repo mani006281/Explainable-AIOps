@@ -55,6 +55,17 @@ const INCIDENT_SUMMARY_QUERY_KEYS = [
   'q',
 ]
 
+const INCIDENT_ANALYTICS_QUERY_KEYS = [
+  'status',
+  'severity',
+  'path',
+  'start_time',
+  'end_time',
+  'q',
+  'granularity',
+  'endpoint_limit',
+]
+
 const INCIDENT_LOG_QUERY_KEYS = [
   'correlation_type',
   'refresh',
@@ -87,6 +98,9 @@ const ADMIN_AUDIT_QUERY_KEYS = [
 
 const MAX_INCIDENT_QUERY_LIMIT = 100
 const MAX_INCIDENT_QUERY_OFFSET = 10000
+const MAX_INCIDENT_PATH_LENGTH = 255
+const MAX_ANALYTICS_ENDPOINT_LIMIT = 50
+const VALID_ANALYTICS_GRANULARITIES = Object.freeze(['auto', 'hour', 'day'])
 const MAX_TRIAGE_SUMMARY_LENGTH = 2000
 const MAX_RESPONSE_ACTION_LENGTH = 2000
 const MAX_OPERATOR_NOTE_LENGTH = 500
@@ -686,6 +700,76 @@ export async function fetchIncidentSummary(params = {}, options = {}) {
   const url = query
     ? `${BASE_URL}/aiops/incidents/summary?${query}`
     : `${BASE_URL}/aiops/incidents/summary`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+function normalizeIncidentAnalyticsParams(params = {}) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    throw new Error('Incident analytics params must be an object.')
+  }
+
+  const normalized = { ...params }
+
+  if (normalized.endpoint_limit !== undefined && normalized.endpoint_limit !== null) {
+    if (
+      typeof normalized.endpoint_limit !== 'number' ||
+      !Number.isInteger(normalized.endpoint_limit) ||
+      normalized.endpoint_limit < 1 ||
+      normalized.endpoint_limit > MAX_ANALYTICS_ENDPOINT_LIMIT
+    ) {
+      throw new Error(
+        `endpoint_limit must be an integer between 1 and ${MAX_ANALYTICS_ENDPOINT_LIMIT}.`
+      )
+    }
+  }
+
+  if (normalized.granularity !== undefined && normalized.granularity !== null) {
+    if (typeof normalized.granularity !== 'string') {
+      throw new Error('granularity must be a string.')
+    }
+    if (normalized.granularity.includes('\0')) {
+      throw new Error('granularity must not contain NUL bytes.')
+    }
+    const cleanedGranularity = normalized.granularity.trim().toLowerCase()
+    if (!cleanedGranularity) {
+      delete normalized.granularity
+    } else if (!VALID_ANALYTICS_GRANULARITIES.includes(cleanedGranularity)) {
+      throw new Error(
+        `granularity must be one of: ${VALID_ANALYTICS_GRANULARITIES.join(', ')}.`
+      )
+    } else {
+      normalized.granularity = cleanedGranularity
+    }
+  }
+
+  if (normalized.path !== undefined && normalized.path !== null) {
+    if (typeof normalized.path !== 'string') {
+      throw new Error('path must be a string.')
+    }
+    if (normalized.path.includes('\0')) {
+      throw new Error('path must not contain NUL bytes.')
+    }
+    const cleanedPath = normalized.path.trim()
+    if (cleanedPath.length > MAX_INCIDENT_PATH_LENGTH) {
+      throw new Error(
+        `path must not exceed ${MAX_INCIDENT_PATH_LENGTH} characters.`
+      )
+    }
+    normalized.path = cleanedPath
+  }
+
+  return normalized
+}
+
+export async function fetchIncidentAnalytics(params = {}, options = {}) {
+  const normalized = normalizeIncidentAnalyticsParams(params)
+  const searchParams = buildSearchParams(normalized, INCIDENT_ANALYTICS_QUERY_KEYS)
+  const query = searchParams.toString()
+  const url = query
+    ? `${BASE_URL}/aiops/incidents/analytics?${query}`
+    : `${BASE_URL}/aiops/incidents/analytics`
 
   const res = await fetchWithTimeout(url, buildRequestOptions(options))
   return readJsonOrThrow(res)

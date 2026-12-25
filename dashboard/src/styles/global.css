@@ -605,3 +605,390 @@ a:hover { text-decoration: underline; }
     grid-template-columns: 1fr;
   }
 }
+
+/* ── Incident Analytics Section ── */
+.analytics-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.analytics-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--spacing-sm);
+  margin-bottom: var(--spacing-md);
+  padding-bottom: var(--spacing-sm);
+  border-bottom: 1px solid var(--color-border-soft);
+}
+
+.analytics-section-heading {
+  margin-bottom: 2px;
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.analytics-subtitle {
+  font-size: 0.82rem;
+  color: var(--color-text-muted);
+}
+
+.analytics-header-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+}
+
+.analytics-kpi-card {
+  padding: var(--spacing-md);
+  min-width: 0;
+}
+
+.analytics-kpi-value {
+  margin-top: var(--spacing-sm);
+  font-size: 1.55rem;
+  color: var(--color-text);
+}
+
+.analytics-kpi-value--danger  { color: var(--color-danger); }
+.analytics-kpi-value--warning { color: var(--color-warning); }
+.analytics-kpi-value--success { color: var(--color-success); }
+.analytics-kpi-value--info    { color: var(--color-info); }
+.analytics-kpi-value--accent  { color: var(--color-accent); }
+
+.analytics-panels-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacing-md);
+}
+
+.analytics-card {
+  min-width: 0;
+}
+
+.analytics-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--spacing-sm);
+  margin-bottom: var(--spacing-md);
+}
+
+.analytics-card-title {
+  margin-bottom: 2px;
+}
+
+.analytics-card-subtitle {
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+}
+
+.analytics-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacing-md);
+}
+
+.analytics-control-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+}
+
+.analytics-control-label {
+  font-size: 0.74rem;
+  color: var(--color-text-dim);
+  margin-right: 2px;
+}
+
+.analytics-control-group .filter-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.analytics-chart-wrapper {
+  width: 100%;
+  min-width: 0;
+  height: 280px;
+}
+
+.analytics-chart-wrapper--compact {
+  height: 175px;
+}
+
+.analytics-empty-compact {
+  padding: var(--spacing-lg) var(--spacing-md);
+}
+
+.analytics-tooltip {
+  min-width: 165px;
+  max-width: 260px;
+}
+
+.analytics-tooltip-title {
+  font-weight: 600;
+  color: var(--color-text);
+  margin-bottom: 6px;
+}
+
+.analytics-tooltip-total {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--color-border-soft);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.analytics-tooltip-row {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  color: var(--color-text-muted);
+  line-height: 1.5;
+}
+
+.analytics-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  margin-top: var(--spacing-sm);
+  padding-top: var(--spacing-sm);
+  border-top: 1px solid var(--color-border-soft);
+}
+
+.analytics-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-soft);
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+}
+
+.analytics-summary-pill strong {
+  color: var(--color-text);
+}
+
+.analytics-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.analytics-dot--critical     { background: var(--color-danger); }
+.analytics-dot--high         { background: var(--color-warning); }
+.analytics-dot--medium       { background: var(--color-info); }
+.analytics-dot--low          { background: var(--color-accent); }
+.analytics-dot--open         { background: var(--color-danger); }
+.analytics-dot--acknowledged { background: var(--color-warning); }
+.analytics-dot--resolved     { background: var(--color-success); }
+
+.analytics-ttr-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacing-sm);
+}
+
+.analytics-ttr-stat {
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-soft);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.analytics-ttr-stat .metric-label {
+  margin-top: 0;
+}
+
+.analytics-ttr-value {
+  margin-top: 4px;
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.analytics-ttr-value--unavailable {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--color-warning);
+}
+
+.analytics-muted-note {
+  margin-top: var(--spacing-sm);
+  font-size: 0.76rem;
+  color: var(--color-text-muted);
+  line-height: 1.45;
+}
+
+.analytics-aging-summary {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--spacing-sm);
+  padding: 10px 12px;
+  margin-bottom: var(--spacing-md);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-soft);
+  border-radius: var(--radius-sm);
+}
+
+.analytics-aging-summary .metric-label {
+  margin-top: 0;
+}
+
+.analytics-aging-oldest {
+  margin-top: 2px;
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.analytics-aging-resolved-ref {
+  text-align: right;
+  font-size: 0.85rem;
+  color: var(--color-text-muted);
+}
+
+.analytics-aging-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+}
+
+.analytics-aging-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.analytics-aging-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.79rem;
+  color: var(--color-text-muted);
+}
+
+.analytics-aging-progress {
+  width: 100%;
+  height: 8px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: var(--color-bg-elevated);
+}
+
+.analytics-aging-progress::-webkit-progress-bar {
+  background: var(--color-bg-elevated);
+  border-radius: 999px;
+}
+
+.analytics-aging-progress.is-fresh {
+  accent-color: var(--color-info);
+}
+.analytics-aging-progress.is-fresh::-webkit-progress-value {
+  background: var(--color-info);
+  border-radius: 999px;
+}
+.analytics-aging-progress.is-fresh::-moz-progress-bar {
+  background: var(--color-info);
+  border-radius: 999px;
+}
+
+.analytics-aging-progress.is-moderate {
+  accent-color: var(--color-accent);
+}
+.analytics-aging-progress.is-moderate::-webkit-progress-value {
+  background: var(--color-accent);
+  border-radius: 999px;
+}
+.analytics-aging-progress.is-moderate::-moz-progress-bar {
+  background: var(--color-accent);
+  border-radius: 999px;
+}
+
+.analytics-aging-progress.is-elevated {
+  accent-color: var(--color-warning);
+}
+.analytics-aging-progress.is-elevated::-webkit-progress-value {
+  background: var(--color-warning);
+  border-radius: 999px;
+}
+.analytics-aging-progress.is-elevated::-moz-progress-bar {
+  background: var(--color-warning);
+  border-radius: 999px;
+}
+
+.analytics-aging-progress.is-stale {
+  accent-color: var(--color-danger);
+}
+.analytics-aging-progress.is-stale::-webkit-progress-value {
+  background: var(--color-danger);
+  border-radius: 999px;
+}
+.analytics-aging-progress.is-stale::-moz-progress-bar {
+  background: var(--color-danger);
+  border-radius: 999px;
+}
+
+.data-table tbody tr.analytics-endpoint-row {
+  cursor: default;
+}
+
+.analytics-endpoint-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--color-info);
+  cursor: pointer;
+  text-align: left;
+  text-decoration: underline dotted rgba(59, 130, 246, 0.45);
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
+.analytics-endpoint-btn:hover {
+  color: var(--color-primary);
+  text-decoration-color: var(--color-primary);
+}
+
+.analytics-endpoint-btn.is-active {
+  color: var(--color-accent);
+  font-weight: 600;
+  text-decoration-color: var(--color-accent);
+}
+
+.data-table th.analytics-num-col,
+.data-table td.analytics-num-col {
+  text-align: right;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .analytics-panels-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .analytics-ttr-grid {
+    grid-template-columns: 1fr;
+  }
+}
