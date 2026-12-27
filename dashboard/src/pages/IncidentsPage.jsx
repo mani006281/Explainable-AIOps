@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import RefreshBar from '../components/RefreshBar'
 import IncidentAnalyticsSection from '../components/IncidentAnalyticsSection'
+import IncidentPatternsSection from '../components/IncidentPatternsSection'
 import {
   fetchIncidentAnalytics,
   fetchIncidents,
@@ -596,6 +597,10 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
   const isAnyLoading = incidentsLoading || analyticsLoading
   const pendingDraftChanges = !areFiltersEqual(draftFilters, appliedFilters)
   const filtersActive = hasAnyActiveFilter(appliedFilters)
+  const appliedApiFilters = useMemo(
+    () => buildFilterApiParams(appliedFilters),
+    [appliedFilters]
+  )
 
   return (
     <div className="page-container">
@@ -777,11 +782,13 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
         <div className="disclaimer-box mb-lg" role="note">
           <div className="flex-between" style={{ flexWrap: 'wrap', gap: 'var(--spacing-sm)' }}>
             <div>
-              <strong>Analytics-only exact endpoint filter active:</strong>{' '}
-              <code className="text-mono">{analyticsPath}</code> is applied to{' '}
-              <strong>Incident Analytics</strong> only. The Incident Log table below is
-              filtered by status, severity, time window, and search query (<code>q</code>),
-              because the incidents listing endpoint does not filter by exact endpoint path.
+              <strong>Exact endpoint filter active:</strong>{' '}
+              <code className="text-mono">{analyticsPath}</code> applies to{' '}
+              <strong>Incident Analytics</strong> and{' '}
+              <strong>Historical Incident Patterns</strong>. The Incident Log table below is
+              not filtered by this exact endpoint path; it uses status, severity, time window,
+              and search query (<code>q</code>) because the incidents listing endpoint does not
+              filter by exact endpoint path.
             </div>
             <button
               type="button"
@@ -794,6 +801,12 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
           </div>
         </div>
       )}
+
+      {/* Historical Incident Patterns (Opt-In / On-Demand) */}
+      <IncidentPatternsSection
+        filterParams={appliedApiFilters}
+        endpointPath={analyticsPath}
+      />
 
       {/* Disclaimer */}
       <div className="disclaimer-box mb-lg">

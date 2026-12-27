@@ -992,3 +992,122 @@ a:hover { text-decoration: underline; }
     grid-template-columns: 1fr;
   }
 }
+
+/* =========================================================================
+   Historical Incident Patterns (Stage 3.3.4.2D)
+   ========================================================================= */
+
+.patterns-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacing-sm);
+}
+
+.patterns-control-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.patterns-control-label {
+  font-size: 0.76rem;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.patterns-select {
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-text);
+  padding: 5px 10px;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.patterns-idle-card {
+  border-style: dashed;
+}
+
+.patterns-row {
+  cursor: default;
+}
+
+.patterns-id {
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+}
+
+.patterns-path {
+  font-size: 0.82rem;
+  color: var(--color-info);
+  overflow-wrap: anywhere;
+  margin-top: 2px;
+}
+
+.patterns-window-cell {
+  min-width: 210px;
+}
+
+.patterns-breakdown-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.patterns-count-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-soft);
+  font-size: 0.7rem;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.patterns-svc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.76rem;
+}
+
+.patterns-svc-item {
+  white-space: nowrap;
+}
+
+.data-table tbody tr.patterns-detail-row {
+  cursor: default;
+  background: var(--color-bg-elevated);
+}
+
+.patterns-evidence-panel {
+  padding: var(--spacing-sm);
+}
+
+.patterns-evidence-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: var(--spacing-sm);
+}
+
+.patterns-evidence-card {
+  background: var(--color-bg-card);
+  border: 1px solid var(--color-border-soft);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+@media (max-width: 720px) {
+  .patterns-controls {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .patterns-window-cell {
+    min-width: 165px;
+  }
+}

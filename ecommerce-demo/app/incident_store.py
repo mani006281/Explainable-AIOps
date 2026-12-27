@@ -22,12 +22,14 @@ Responsibilities
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import statistics
 import threading
 import uuid
 from collections import deque
+import datetime as _dt_module
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 
@@ -38,6 +40,7 @@ from sqlalchemy.orm import selectinload, sessionmaker
 
 from app.database import engine as default_engine
 from app.incident_models import (
+    AiopsAnomalyOperation,
     AiopsBase,
     AiopsIncident,
     AiopsIncidentEvent,
@@ -46,6 +49,7 @@ from app.incident_models import (
     AiopsLog,
 )
 from app.log_ingestion import (
+    CORRELATION_METADATA,
     _escape_like_pattern,
     _reject_nul_bytes,
     parse_iso_utc_timestamp,
@@ -74,6 +78,17 @@ MAX_RESPONSE_ACTION_LENGTH: int = 2000
 MAX_OPERATOR_NOTE_LENGTH: int = 500
 DEFAULT_ADVISORY_CORRELATED_LOGS_LIMIT: int = 25
 MAX_ADVISORY_CORRELATED_LOGS_LIMIT: int = 50
+DEFAULT_PATTERN_WINDOW_DAYS: int = 7
+MAX_PATTERN_WINDOW_DAYS: int = 90
+DEFAULT_PATTERN_LIMIT: int = 10
+MAX_PATTERN_LIMIT: int = 50
+DEFAULT_MIN_PATTERN_OCCURRENCES: int = 2
+MAX_MIN_PATTERN_OCCURRENCES: int = 20
+MAX_PATTERN_SAMPLE_INCIDENTS: int = 2000
+MAX_PATTERN_SERVICE_CHUNK_SIZE: int = 500
+MAX_SUPPORTING_INCIDENTS_PER_PATTERN: int = 5
+MAX_PATTERN_BASELINE_SCAN: int = 5000
+MIN_BASELINE_COMPARISON_VOLUME: int = 3
 
 _UNSET = object()
 
@@ -796,7 +811,7 @@ def _build_sql_incident_conditions(filters: dict[str, Any]) -> list[Any]:
 
 
 def _parse_fallback_incident_dt(value: Any) -> datetime:
-    if isinstance(value, datetime):
+    if isinstance(value, _dt_module.datetime):
         return (
             value.replace(tzinfo=timezone.utc)
             if value.tzinfo is None
@@ -1126,7 +1141,7 @@ def _parse_optional_strict_utc_dt(value: Any) -> Optional[datetime]:
     """
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, datetime):
+    if isinstance(value, _dt_module.datetime):
         return (
             value.replace(tzinfo=timezone.utc)
             if value.tzinfo is None
@@ -2205,7 +2220,7 @@ def get_incident_summary(
 
 
 def _normalize_utc_dt(value: Any) -> datetime:
-    if isinstance(value, datetime):
+    if isinstance(value, _dt_module.datetime):
         return (
             value.replace(tzinfo=timezone.utc)
             if value.tzinfo is None
@@ -2869,6 +2884,1056 @@ def get_incident_analytics(
             "median_resolution_seconds": None,
         },
         aging=aging_dict,
+    )
+
+
+def _validate_pattern_parameters(
+    *,
+    window_days: int,
+    pattern_limit: int,
+    min_occurrences: int,
+) -> tuple[int, int, int]:
+    """Validate bounded window and clustering controls for `get_incident_patterns`."""
+    if isinstance(window_days, bool) or not isinstance(window_days, int):
+        raise ValueError("window_days must be an integer.")
+    if not (1 <= window_days <= MAX_PATTERN_WINDOW_DAYS):
+        raise ValueError(
+            f"window_days must be between 1 and {MAX_PATTERN_WINDOW_DAYS}."
+        )
+
+    if isinstance(pattern_limit, bool) or not isinstance(pattern_limit, int):
+        raise ValueError("pattern_limit must be an integer.")
+    if not (1 <= pattern_limit <= MAX_PATTERN_LIMIT):
+        raise ValueError(
+            f"pattern_limit must be between 1 and {MAX_PATTERN_LIMIT}."
+        )
+
+    if isinstance(min_occurrences, bool) or not isinstance(min_occurrences, int):
+        raise ValueError("min_occurrences must be an integer.")
+    if not (1 <= min_occurrences <= MAX_MIN_PATTERN_OCCURRENCES):
+        raise ValueError(
+            f"min_occurrences must be between 1 and {MAX_MIN_PATTERN_OCCURRENCES}."
+        )
+
+    return window_days, pattern_limit, min_occurrences
+
+
+def _resolve_pattern_windows(
+    *,
+    window_days: int,
+    start_dt: Optional[datetime],
+    end_dt: Optional[datetime],
+    now_utc: datetime,
+) -> dict[str, Any]:
+    """
+    Resolve non-overlapping UTC `[current_start, current_end]` and preceding
+    `[previous_start, previous_end)` analysis windows capped at `MAX_PATTERN_WINDOW_DAYS`
+    and bounded at or before `now_utc`.
+    """
+    ref_now = _normalize_utc_dt(now_utc)
+    max_span = timedelta(days=MAX_PATTERN_WINDOW_DAYS)
+
+    if start_dt is not None and end_dt is not None:
+        if start_dt > ref_now:
+            raise ValueError("start_time cannot be in the future.")
+        if (end_dt - start_dt) > max_span:
+            raise ValueError(
+                f"Pattern analysis range must not exceed {MAX_PATTERN_WINDOW_DAYS} days."
+            )
+        cur_start = start_dt
+        cur_end = min(end_dt, ref_now)
+        span = cur_end - cur_start
+        prev_end = cur_start
+        prev_start = cur_start - span
+    elif start_dt is not None:
+        if start_dt > ref_now:
+            raise ValueError("start_time cannot be in the future.")
+        if (ref_now - start_dt) > max_span:
+            raise ValueError(
+                f"Pattern analysis range must not exceed {MAX_PATTERN_WINDOW_DAYS} days."
+            )
+        cur_start = start_dt
+        cur_end = ref_now
+        span = cur_end - cur_start
+        prev_end = cur_start
+        prev_start = cur_start - span
+    elif end_dt is not None:
+        requested_span = timedelta(days=window_days)
+        requested_start = end_dt - requested_span
+        if requested_start > ref_now:
+            raise ValueError("Requested pattern analysis window is in the future.")
+        cur_start = requested_start
+        cur_end = min(end_dt, ref_now)
+        span = cur_end - cur_start
+        prev_end = cur_start
+        prev_start = cur_start - span
+    else:
+        requested_span = timedelta(days=window_days)
+        cur_end = ref_now
+        cur_start = ref_now - requested_span
+        prev_end = cur_start
+        prev_start = cur_start - requested_span
+
+    return {
+        "window_days": window_days,
+        "cur_start": cur_start,
+        "cur_end": cur_end,
+        "prev_start": prev_start,
+        "prev_end": prev_end,
+        "ref_now": ref_now,
+    }
+
+
+def _classify_incident_status_group(status_code: Any) -> str:
+    """Map an incident status code into a deterministic status-group bucket."""
+    if isinstance(status_code, bool) or not isinstance(status_code, int):
+        return "unknown"
+    if status_code == 0:
+        return "connection_error"
+    if 500 <= status_code <= 599:
+        return "5xx"
+    if 400 <= status_code <= 499:
+        return "4xx"
+    if 300 <= status_code <= 399:
+        return "3xx"
+    if 200 <= status_code <= 299:
+        return "2xx"
+    if 100 <= status_code <= 199:
+        return "1xx"
+    return "unknown"
+
+
+def _extract_incident_features(top_contributing_features: Any) -> tuple[str, list[str]]:
+    """
+    Extract `(primary_feature, top3_features)` deterministically from persisted
+    `top_contributing_features` payloads.
+    """
+    if not isinstance(top_contributing_features, list):
+        return "unknown", []
+
+    ranked_items: list[tuple[int, int, str]] = []
+    for idx, entry in enumerate(top_contributing_features):
+        if not isinstance(entry, dict):
+            continue
+        raw_feat = entry.get("feature")
+        if not isinstance(raw_feat, str):
+            continue
+        clean_feat = sanitize_log_text(raw_feat.strip())
+        if not clean_feat:
+            continue
+        raw_rank = entry.get("rank")
+        rank_val = (
+            int(raw_rank)
+            if (not isinstance(raw_rank, bool) and isinstance(raw_rank, int))
+            else (idx + 1)
+        )
+        ranked_items.append((rank_val, idx, clean_feat))
+
+    ranked_items.sort(key=lambda item: (item[0], item[1]))
+    seen: set[str] = set()
+    ordered_features: list[str] = []
+    for _, _, feat_name in ranked_items:
+        if feat_name not in seen:
+            seen.add(feat_name)
+            ordered_features.append(feat_name)
+        if len(ordered_features) >= 3:
+            break
+
+    primary_feature = ordered_features[0] if ordered_features else "unknown"
+    return primary_feature, ordered_features
+
+
+def _build_pattern_signature(
+    path: Any,
+    status_code: Any,
+    top_contributing_features: Any,
+) -> tuple[tuple[str, str, str], str, list[str], Optional[int]]:
+    """
+    Build deterministic `(path, status_group, primary_feature)` signature and
+    corresponding stable `pattern_id`.
+    """
+    clean_path = (
+        sanitize_log_text(path.strip())
+        if isinstance(path, str) and path.strip()
+        else "unknown"
+    )
+    status_group = _classify_incident_status_group(status_code)
+    primary_feature, top3_features = _extract_incident_features(
+        top_contributing_features
+    )
+    sig_key = (clean_path, status_group, primary_feature)
+    digest_input = f"{clean_path}\n{status_group}\n{primary_feature}".encode("utf-8")
+    pattern_id = f"PAT-{hashlib.sha256(digest_input).hexdigest()[:12].upper()}"
+    valid_sc = (
+        int(status_code)
+        if (not isinstance(status_code, bool) and isinstance(status_code, int) and status_code >= 0)
+        else None
+    )
+    return sig_key, pattern_id, top3_features, valid_sc
+
+
+def _compute_valid_anomaly_ratio(
+    reconstruction_error: Any,
+    threshold: Any,
+) -> Optional[float]:
+    """Compute finite `reconstruction_error / threshold` using priority validation rules."""
+    err_valid = (
+        not isinstance(reconstruction_error, bool)
+        and isinstance(reconstruction_error, (int, float))
+        and math.isfinite(float(reconstruction_error))
+        and float(reconstruction_error) >= 0.0
+    )
+    thresh_valid = (
+        not isinstance(threshold, bool)
+        and isinstance(threshold, (int, float))
+        and math.isfinite(float(threshold))
+        and float(threshold) > 0.0
+    )
+    if not (err_valid and thresh_valid):
+        return None
+    return float(reconstruction_error) / float(threshold)
+
+
+def _sanitize_supporting_incident_evidence(rec: dict[str, Any]) -> dict[str, Any]:
+    """Return strictly allow-listed sanitized supporting incident evidence."""
+    return {
+        "incident_id": str(rec["incident_id"]),
+        "timestamp_utc": rec["timestamp_dt"].isoformat(),
+        "severity": str(rec["severity"]),
+        "status": str(rec["status"]),
+    }
+
+
+def _load_pattern_services_sql(
+    session: Any,
+    incident_ids: Sequence[str],
+) -> dict[str, list[tuple[str, str]]]:
+    """
+    Bulk-load deduplicated `(service, attribution_kind)` mappings across chunked
+    `<= MAX_PATTERN_SERVICE_CHUNK_SIZE` SQL queries.
+
+    Deterministic attribution (`AiopsIncidentRequest`, `exact_request_id` log links,
+    `AiopsAnomalyOperation`) takes precedence over heuristic log links for the same
+    `(incident_id, service)` pair so no pair is ever counted twice.
+    """
+    unique_ids = sorted(
+        {
+            iid.strip()
+            for iid in incident_ids
+            if isinstance(iid, str) and iid.strip()
+        }
+    )
+    if not unique_ids:
+        return {}
+
+    kind_by_pair: dict[tuple[str, str], str] = {}
+
+    def _record_pair(raw_iid: Any, raw_service: Any, kind: str) -> None:
+        if not isinstance(raw_iid, str) or not isinstance(raw_service, str):
+            return
+        iid_clean = raw_iid.strip()
+        svc_clean = sanitize_log_text(raw_service.strip())
+        if not iid_clean or not svc_clean:
+            return
+        pair = (iid_clean, svc_clean)
+        existing = kind_by_pair.get(pair)
+        if existing is None:
+            kind_by_pair[pair] = kind
+        elif kind == "deterministic" and existing != "deterministic":
+            kind_by_pair[pair] = "deterministic"
+
+    for start_idx in range(0, len(unique_ids), MAX_PATTERN_SERVICE_CHUNK_SIZE):
+        chunk = unique_ids[start_idx : start_idx + MAX_PATTERN_SERVICE_CHUNK_SIZE]
+
+        link_rows = session.execute(
+            select(
+                AiopsIncidentLogLink.incident_id,
+                AiopsLog.service,
+                AiopsIncidentLogLink.correlation_type,
+            )
+            .join(AiopsLog, AiopsIncidentLogLink.log_id == AiopsLog.log_id)
+            .where(AiopsIncidentLogLink.incident_id.in_(chunk))
+            .distinct()
+        ).all()
+        for iid_val, svc_val, corr_type_val in link_rows:
+            is_heuristic, _ = CORRELATION_METADATA.get(
+                str(corr_type_val or "").strip(), (True, "")
+            )
+            kind = "heuristic" if is_heuristic else "deterministic"
+            _record_pair(iid_val, svc_val, kind)
+
+        req_rows = session.execute(
+            select(AiopsIncidentRequest.incident_id, AiopsLog.service)
+            .join(AiopsLog, AiopsIncidentRequest.request_id == AiopsLog.request_id)
+            .where(AiopsIncidentRequest.incident_id.in_(chunk))
+            .distinct()
+        ).all()
+        for iid_val, svc_val in req_rows:
+            _record_pair(iid_val, svc_val, "deterministic")
+
+        op_rows = session.execute(
+            select(AiopsAnomalyOperation.incident_id, AiopsAnomalyOperation.service)
+            .where(
+                AiopsAnomalyOperation.incident_id.isnot(None),
+                AiopsAnomalyOperation.incident_id.in_(chunk),
+            )
+            .distinct()
+        ).all()
+        for iid_val, svc_val in op_rows:
+            _record_pair(iid_val, svc_val, "deterministic")
+
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for (iid_clean, svc_clean), kind in sorted(
+        kind_by_pair.items(),
+        key=lambda item: (item[0][0], item[0][1]),
+    ):
+        grouped.setdefault(iid_clean, []).append((svc_clean, kind))
+    return grouped
+
+
+def _build_period_comparison(
+    current_count: int,
+    previous_count: int,
+    *,
+    storage_mode: str,
+    current_partial: bool = False,
+    baseline_partial: bool = False,
+) -> dict[str, Any]:
+    """
+    Build historical period comparison with insufficient-baseline protection so
+    zero-baseline or volatile `memory_fallback` periods never emit misleading 100% spikes.
+    """
+    if storage_mode == "memory_fallback":
+        return {
+            "current_count": int(current_count),
+            "previous_count": int(previous_count),
+            "delta_count": int(current_count) - int(previous_count),
+            "delta_pct": None,
+            "direction": "insufficient_history",
+            "comparison_available": False,
+            "insufficient_history": True,
+            "low_baseline_volume": True,
+            "explanation": (
+                "Historical period comparison is unreliable in memory_fallback mode "
+                f"(volatile {MAX_INCIDENTS}-incident retention limit)."
+            ),
+        }
+
+    if previous_count <= 0:
+        return {
+            "current_count": int(current_count),
+            "previous_count": 0,
+            "delta_count": int(current_count),
+            "delta_pct": None,
+            "direction": "new_or_unmeasured" if current_count > 0 else "flat",
+            "comparison_available": False,
+            "insufficient_history": True,
+            "low_baseline_volume": True,
+            "explanation": (
+                "Preceding historical window recorded 0 matching incidents; "
+                "relative percentage change is omitted to prevent misleading spike alerts."
+            ),
+        }
+
+    delta_count = int(current_count) - int(previous_count)
+    delta_pct = round((delta_count / float(previous_count)) * 100.0, 1)
+    low_baseline_volume = int(previous_count) < MIN_BASELINE_COMPARISON_VOLUME
+    insufficient_history = bool(current_partial or baseline_partial)
+    comparison_available = not insufficient_history
+
+    if delta_count > 0:
+        direction = "increasing"
+    elif delta_count < 0:
+        direction = "decreasing"
+    else:
+        direction = "flat"
+
+    notes: list[str] = []
+    if insufficient_history:
+        notes.append(
+            "Comparison is marked partial because candidate or baseline scan caps were reached."
+        )
+    if low_baseline_volume:
+        notes.append(
+            f"Low baseline volume ({previous_count} incident(s) in preceding window); interpret percentage delta cautiously."
+        )
+    if not notes:
+        notes.append(
+            f"Compared {current_count} current-window incident(s) against {previous_count} in the preceding window."
+        )
+
+    return {
+        "current_count": int(current_count),
+        "previous_count": int(previous_count),
+        "delta_count": delta_count,
+        "delta_pct": delta_pct,
+        "direction": direction,
+        "comparison_available": comparison_available,
+        "insufficient_history": insufficient_history,
+        "low_baseline_volume": low_baseline_volume,
+        "explanation": " ".join(notes),
+    }
+
+
+def _extract_valid_pattern_record(
+    *,
+    incident_id: Any,
+    timestamp_value: Any,
+    severity: Any,
+    status: Any,
+    path: Any,
+    status_code: Any,
+    reconstruction_error: Any,
+    threshold: Any,
+    top_contributing_features: Any,
+    ref_now: datetime,
+    cur_start: Optional[datetime] = None,
+    cur_end: Optional[datetime] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Validate and normalize a single incident projection for pattern aggregation.
+    Excludes records with missing, invalid, or future timestamps (`> ref_now`).
+    """
+    if not isinstance(incident_id, str) or not incident_id.strip():
+        return None
+    ts_dt = _parse_optional_strict_utc_dt(timestamp_value)
+    if ts_dt is None or ts_dt > ref_now:
+        return None
+    if cur_start is not None and ts_dt < cur_start:
+        return None
+    if cur_end is not None and ts_dt > cur_end:
+        return None
+
+    clean_sev = severity.strip() if isinstance(severity, str) else ""
+    if clean_sev not in VALID_SEVERITIES:
+        clean_sev = DEFAULT_SEVERITY
+
+    clean_status = status.strip() if isinstance(status, str) else ""
+    if clean_status not in VALID_STATUSES:
+        clean_status = "Open"
+
+    sig_key, pattern_id, top3_features, valid_sc = _build_pattern_signature(
+        path,
+        status_code,
+        top_contributing_features,
+    )
+    error_ratio = _compute_valid_anomaly_ratio(reconstruction_error, threshold)
+
+    return {
+        "incident_id": incident_id.strip(),
+        "timestamp_dt": ts_dt,
+        "timestamp_epoch": ts_dt.timestamp(),
+        "severity": clean_sev,
+        "status": clean_status,
+        "path": sig_key[0],
+        "status_group": sig_key[1],
+        "primary_feature": sig_key[2],
+        "signature": sig_key,
+        "pattern_id": pattern_id,
+        "top3_features": top3_features,
+        "status_code": valid_sc,
+        "error_ratio": error_ratio,
+    }
+
+
+def _aggregate_incident_patterns(
+    *,
+    current_records: list[dict[str, Any]],
+    service_map: dict[str, list[tuple[str, str]]],
+    service_attribution_available: bool,
+    storage_mode: str,
+    total_matching_current: int,
+    previous_total_count: int,
+    previous_signature_counts_fn: Any,
+    window_info: dict[str, Any],
+    applied_filters: dict[str, Any],
+    pattern_limit: int,
+    min_occurrences: int,
+) -> dict[str, Any]:
+    """
+    Shared deterministic aggregation for SQL and `memory_fallback` pattern analysis.
+    """
+    sampled_count = len(current_records)
+    current_partial = (
+        storage_mode == "memory_fallback"
+        or total_matching_current > sampled_count
+    )
+
+    sig_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+    service_buckets: dict[str, dict[str, Any]] = {}
+    feature_buckets: dict[str, dict[str, Any]] = {}
+
+    unattributed_service_incidents = 0
+    deterministic_attributed_incidents = 0
+    heuristic_only_attributed_incidents = 0
+
+    for rec in current_records:
+        sig_key = rec["signature"]
+        ts_dt = rec["timestamp_dt"]
+        sev = rec["severity"]
+        st = rec["status"]
+        ratio = rec["error_ratio"]
+        iid = rec["incident_id"]
+        svc_entries = service_map.get(iid, []) if service_attribution_available else []
+
+        bucket = sig_buckets.get(sig_key)
+        if bucket is None:
+            bucket = {
+                "pattern_id": rec["pattern_id"],
+                "signature": {
+                    "path": sig_key[0],
+                    "status_group": sig_key[1],
+                    "primary_feature": sig_key[2],
+                },
+                "sig_key": sig_key,
+                "occurrence_count": 0,
+                "first_seen_dt": ts_dt,
+                "last_seen_dt": ts_dt,
+                "status_counts": {name: 0 for name in VALID_STATUSES},
+                "severity_counts": {name: 0 for name in VALID_SEVERITIES},
+                "status_codes": set(),
+                "error_ratios": [],
+                "records": [],
+                "service_counts": {},
+                "unattributed_count": 0,
+            }
+            sig_buckets[sig_key] = bucket
+
+        bucket["occurrence_count"] += 1
+        if ts_dt < bucket["first_seen_dt"]:
+            bucket["first_seen_dt"] = ts_dt
+        if ts_dt > bucket["last_seen_dt"]:
+            bucket["last_seen_dt"] = ts_dt
+        bucket["status_counts"][st] += 1
+        bucket["severity_counts"][sev] += 1
+        if rec["status_code"] is not None:
+            bucket["status_codes"].add(rec["status_code"])
+        if ratio is not None:
+            bucket["error_ratios"].append(ratio)
+        bucket["records"].append(rec)
+
+        # Track feature drivers across top 3 contributing features without double-counting
+        top3 = rec["top3_features"]
+        if top3:
+            for feat_pos, feat_name in enumerate(top3):
+                f_entry = feature_buckets.get(feat_name)
+                if f_entry is None:
+                    f_entry = {
+                        "feature": feat_name,
+                        "primary_count": 0,
+                        "top3_count": 0,
+                        "open_count": 0,
+                        "critical_high_count": 0,
+                    }
+                    feature_buckets[feat_name] = f_entry
+                f_entry["top3_count"] += 1
+                if feat_pos == 0:
+                    f_entry["primary_count"] += 1
+                if st == "Open":
+                    f_entry["open_count"] += 1
+                if sev in ("Critical", "High"):
+                    f_entry["critical_high_count"] += 1
+
+        # Service attribution breakdown without double-counting (incident_id, service)
+        if not svc_entries:
+            unattributed_service_incidents += 1
+            bucket["unattributed_count"] += 1
+        else:
+            has_det = any(kind == "deterministic" for _, kind in svc_entries)
+            if has_det:
+                deterministic_attributed_incidents += 1
+            else:
+                heuristic_only_attributed_incidents += 1
+
+            for svc_name, kind in svc_entries:
+                pat_svc = bucket["service_counts"].get(svc_name)
+                if pat_svc is None:
+                    pat_svc = {
+                        "service": svc_name,
+                        "incident_count": 0,
+                        "deterministic_count": 0,
+                        "heuristic_count": 0,
+                    }
+                    bucket["service_counts"][svc_name] = pat_svc
+                pat_svc["incident_count"] += 1
+                if kind == "deterministic":
+                    pat_svc["deterministic_count"] += 1
+                else:
+                    pat_svc["heuristic_count"] += 1
+
+                s_entry = service_buckets.get(svc_name)
+                if s_entry is None:
+                    s_entry = {
+                        "service": svc_name,
+                        "incident_count": 0,
+                        "deterministic_count": 0,
+                        "heuristic_count": 0,
+                        "status_counts": {name: 0 for name in VALID_STATUSES},
+                        "severity_counts": {name: 0 for name in VALID_SEVERITIES},
+                        "paths": set(),
+                        "first_seen_dt": ts_dt,
+                        "last_seen_dt": ts_dt,
+                        "records": [],
+                    }
+                    service_buckets[svc_name] = s_entry
+
+                s_entry["incident_count"] += 1
+                if kind == "deterministic":
+                    s_entry["deterministic_count"] += 1
+                else:
+                    s_entry["heuristic_count"] += 1
+                s_entry["status_counts"][st] += 1
+                s_entry["severity_counts"][sev] += 1
+                s_entry["paths"].add(sig_key[0])
+                if ts_dt < s_entry["first_seen_dt"]:
+                    s_entry["first_seen_dt"] = ts_dt
+                if ts_dt > s_entry["last_seen_dt"]:
+                    s_entry["last_seen_dt"] = ts_dt
+                s_entry["records"].append(rec)
+
+    recurring_buckets = [
+        b for b in sig_buckets.values() if b["occurrence_count"] >= min_occurrences
+    ]
+    recurring_buckets.sort(
+        key=lambda b: (
+            -b["occurrence_count"],
+            -b["status_counts"]["Open"],
+            -b["last_seen_dt"].timestamp(),
+            b["pattern_id"],
+        )
+    )
+    total_recurring_patterns = len(recurring_buckets)
+    selected_buckets = recurring_buckets[:pattern_limit]
+
+    selected_signatures = [b["sig_key"] for b in selected_buckets]
+    prev_sig_counts, baseline_partial = previous_signature_counts_fn(
+        selected_signatures
+    )
+
+    patterns_out: list[dict[str, Any]] = []
+    for b in selected_buckets:
+        occ = b["occurrence_count"]
+        first_dt = b["first_seen_dt"]
+        last_dt = b["last_seen_dt"]
+        span_seconds = max(0.0, (last_dt - first_dt).total_seconds())
+        avg_recurrence_seconds = (
+            round(span_seconds / float(occ - 1), 2) if occ >= 2 else None
+        )
+        ratios = b["error_ratios"]
+        avg_error_ratio = round(sum(ratios) / len(ratios), 4) if ratios else None
+
+        sorted_records = sorted(
+            b["records"],
+            key=lambda r: (-r["timestamp_epoch"], r["incident_id"]),
+        )[:MAX_SUPPORTING_INCIDENTS_PER_PATTERN]
+        supporting = [_sanitize_supporting_incident_evidence(r) for r in sorted_records]
+
+        prev_sig_count = int(prev_sig_counts.get(b["sig_key"], 0))
+        pat_comparison = _build_period_comparison(
+            occ,
+            prev_sig_count,
+            storage_mode=storage_mode,
+            current_partial=current_partial,
+            baseline_partial=baseline_partial,
+        )
+
+        svc_breakdown = sorted(
+            b["service_counts"].values(),
+            key=lambda item: (-item["incident_count"], item["service"]),
+        )
+        patterns_out.append(
+            {
+                "pattern_id": b["pattern_id"],
+                "signature": b["signature"],
+                "occurrence_count": occ,
+                "first_seen_utc": first_dt.isoformat(),
+                "last_seen_utc": last_dt.isoformat(),
+                "span_seconds": round(span_seconds, 2),
+                "avg_recurrence_seconds": avg_recurrence_seconds,
+                "open_count": b["status_counts"]["Open"],
+                "acknowledged_count": b["status_counts"]["Acknowledged"],
+                "resolved_count": b["status_counts"]["Resolved"],
+                "status_counts": b["status_counts"],
+                "severity_counts": b["severity_counts"],
+                "status_codes": sorted(b["status_codes"]),
+                "avg_error_ratio": avg_error_ratio,
+                "period_comparison": pat_comparison,
+                "service_attribution": {
+                    "attributed_services": svc_breakdown,
+                    "unattributed_incidents": b["unattributed_count"],
+                },
+                "supporting_incidents": supporting,
+            }
+        )
+
+    service_patterns_out: list[dict[str, Any]] = []
+    if service_attribution_available:
+        sorted_services = sorted(
+            service_buckets.values(),
+            key=lambda s: (
+                -s["incident_count"],
+                -s["status_counts"]["Open"],
+                s["service"],
+            ),
+        )[:pattern_limit]
+        for s_entry in sorted_services:
+            sorted_svc_recs = sorted(
+                s_entry["records"],
+                key=lambda r: (-r["timestamp_epoch"], r["incident_id"]),
+            )[:MAX_SUPPORTING_INCIDENTS_PER_PATTERN]
+            service_patterns_out.append(
+                {
+                    "service": s_entry["service"],
+                    "incident_count": s_entry["incident_count"],
+                    "deterministic_count": s_entry["deterministic_count"],
+                    "heuristic_count": s_entry["heuristic_count"],
+                    "open_count": s_entry["status_counts"]["Open"],
+                    "acknowledged_count": s_entry["status_counts"]["Acknowledged"],
+                    "resolved_count": s_entry["status_counts"]["Resolved"],
+                    "severity_counts": s_entry["severity_counts"],
+                    "affected_paths": sorted(s_entry["paths"]),
+                    "first_seen_utc": s_entry["first_seen_dt"].isoformat(),
+                    "last_seen_utc": s_entry["last_seen_dt"].isoformat(),
+                    "supporting_incidents": [
+                        _sanitize_supporting_incident_evidence(r)
+                        for r in sorted_svc_recs
+                    ],
+                }
+            )
+
+    sorted_features = sorted(
+        feature_buckets.values(),
+        key=lambda f: (-f["primary_count"], -f["top3_count"], f["feature"]),
+    )[:pattern_limit]
+    feature_drivers_out = [
+        {
+            "feature": f_entry["feature"],
+            "primary_count": f_entry["primary_count"],
+            "top3_count": f_entry["top3_count"],
+            "primary_share_pct": (
+                round((f_entry["primary_count"] / float(sampled_count)) * 100.0, 1)
+                if sampled_count > 0
+                else 0.0
+            ),
+            "top3_share_pct": (
+                round((f_entry["top3_count"] / float(sampled_count)) * 100.0, 1)
+                if sampled_count > 0
+                else 0.0
+            ),
+            "open_count": f_entry["open_count"],
+            "critical_high_count": f_entry["critical_high_count"],
+        }
+        for f_entry in sorted_features
+    ]
+
+    global_comparison = _build_period_comparison(
+        total_matching_current,
+        previous_total_count,
+        storage_mode=storage_mode,
+        current_partial=current_partial,
+        baseline_partial=False,
+    )
+
+    return {
+        "service": "ecommerce-aiops",
+        "storage_mode": storage_mode,
+        "partial_coverage": bool(current_partial or baseline_partial),
+        "fallback_capacity": MAX_INCIDENTS if storage_mode == "memory_fallback" else None,
+        "service_attribution_available": service_attribution_available,
+        "advisory_disclaimer": ADVISORY_DISCLAIMER,
+        "window": {
+            "window_days": window_info["window_days"],
+            "current_start_utc": window_info["cur_start"].isoformat(),
+            "current_end_utc": window_info["cur_end"].isoformat(),
+            "previous_start_utc": window_info["prev_start"].isoformat(),
+            "previous_end_utc": window_info["prev_end"].isoformat(),
+        },
+        "filters": applied_filters,
+        "parameters": {
+            "pattern_limit": pattern_limit,
+            "min_occurrences": min_occurrences,
+            "sample_limit": MAX_PATTERN_SAMPLE_INCIDENTS,
+            "service_chunk_size": MAX_PATTERN_SERVICE_CHUNK_SIZE,
+            "baseline_scan_limit": MAX_PATTERN_BASELINE_SCAN,
+        },
+        "summary": {
+            "total_matching_incidents": int(total_matching_current),
+            "sampled_incidents": sampled_count,
+            "total_signatures": len(sig_buckets),
+            "total_recurring_patterns": total_recurring_patterns,
+            "returned_patterns": len(patterns_out),
+            "unattributed_service_incidents": unattributed_service_incidents,
+            "deterministic_attributed_incidents": deterministic_attributed_incidents,
+            "heuristic_only_attributed_incidents": heuristic_only_attributed_incidents,
+        },
+        "period_comparison": global_comparison,
+        "patterns": patterns_out,
+        "service_patterns": service_patterns_out,
+        "feature_drivers": feature_drivers_out,
+    }
+
+
+def get_incident_patterns(
+    *,
+    window_days: int = DEFAULT_PATTERN_WINDOW_DAYS,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    path: Optional[str] = None,
+    q: Optional[str] = None,
+    pattern_limit: int = DEFAULT_PATTERN_LIMIT,
+    min_occurrences: int = DEFAULT_MIN_PATTERN_OCCURRENCES,
+    now_utc: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Strictly read-only historical incident pattern analysis engine supporting SQL
+    and `memory_fallback` parity.
+
+    Clusters bounded incident samples by deterministic `(path, status_group,
+    primary_feature)` signature, compares occurrence counts against an aligned
+    preceding historical window with insufficient-baseline protection, aggregates
+    feature drivers, and attributes linked services using chunked SQL lookups
+    without duplicating `(incident_id, service)` pairs or fabricating attribution.
+    """
+    valid_days, valid_limit, valid_min_occ = _validate_pattern_parameters(
+        window_days=window_days,
+        pattern_limit=pattern_limit,
+        min_occurrences=min_occurrences,
+    )
+    filters, applied_filters = _normalize_incident_query_filters(
+        status=status,
+        severity=severity,
+        path=path,
+        start_time=start_time,
+        end_time=end_time,
+        q=q,
+        include_path_filter=True,
+    )
+
+    ref_now = (
+        _normalize_utc_dt(now_utc)
+        if now_utc is not None
+        else datetime.now(timezone.utc)
+    )
+    window_info = _resolve_pattern_windows(
+        window_days=valid_days,
+        start_dt=filters["start_dt"],
+        end_dt=filters["end_dt"],
+        now_utc=ref_now,
+    )
+    cur_start = window_info["cur_start"]
+    cur_end = window_info["cur_end"]
+    prev_start = window_info["prev_start"]
+    prev_end = window_info["prev_end"]
+
+    non_time_filters = dict(filters)
+    non_time_filters["start_dt"] = None
+    non_time_filters["end_dt"] = None
+
+    if _tables_initialized:
+        try:
+            with _db_lock:
+                dialect_name = str(_active_engine.dialect.name)
+
+            base_conditions = _build_sql_incident_conditions(non_time_filters)
+            cur_conditions = [
+                *base_conditions,
+                AiopsIncident.timestamp_utc.isnot(None),
+                AiopsIncident.timestamp_utc >= cur_start,
+                AiopsIncident.timestamp_utc <= cur_end,
+            ]
+            prev_conditions = [
+                *base_conditions,
+                AiopsIncident.timestamp_utc.isnot(None),
+                AiopsIncident.timestamp_utc >= prev_start,
+                AiopsIncident.timestamp_utc < prev_end,
+            ]
+
+            with _SessionLocal() as session:
+                total_matching_current = int(
+                    session.execute(
+                        select(func.count())
+                        .select_from(AiopsIncident)
+                        .where(*cur_conditions)
+                    ).scalar_one()
+                    or 0
+                )
+                previous_total_count = int(
+                    session.execute(
+                        select(func.count())
+                        .select_from(AiopsIncident)
+                        .where(*prev_conditions)
+                    ).scalar_one()
+                    or 0
+                )
+
+                sample_stmt = (
+                    select(
+                        AiopsIncident.incident_id,
+                        AiopsIncident.timestamp_utc,
+                        AiopsIncident.severity,
+                        AiopsIncident.status,
+                        AiopsIncident.path,
+                        AiopsIncident.status_code,
+                        AiopsIncident.reconstruction_error,
+                        AiopsIncident.threshold,
+                        AiopsIncident.top_contributing_features,
+                    )
+                    .select_from(AiopsIncident)
+                    .where(*cur_conditions)
+                    .order_by(AiopsIncident.timestamp_utc.desc(), AiopsIncident.id.desc())
+                    .limit(MAX_PATTERN_SAMPLE_INCIDENTS)
+                )
+                sample_rows = session.execute(sample_stmt).all()
+
+                current_records: list[dict[str, Any]] = []
+                for row in sample_rows:
+                    parsed_rec = _extract_valid_pattern_record(
+                        incident_id=row.incident_id,
+                        timestamp_value=row.timestamp_utc,
+                        severity=row.severity,
+                        status=row.status,
+                        path=row.path,
+                        status_code=row.status_code,
+                        reconstruction_error=row.reconstruction_error,
+                        threshold=row.threshold,
+                        top_contributing_features=row.top_contributing_features,
+                        ref_now=ref_now,
+                        cur_start=cur_start,
+                        cur_end=cur_end,
+                    )
+                    if parsed_rec is not None:
+                        current_records.append(parsed_rec)
+
+                service_map = _load_pattern_services_sql(
+                    session,
+                    [rec["incident_id"] for rec in current_records],
+                )
+
+                def _load_sql_previous_sig_counts(
+                    selected_sigs: list[tuple[str, str, str]],
+                ) -> tuple[dict[tuple[str, str, str], int], bool]:
+                    if not selected_sigs or previous_total_count <= 0:
+                        return {}, False
+                    target_sig_set = set(selected_sigs)
+                    target_paths = sorted({sig[0] for sig in target_sig_set})
+                    prev_proj_rows = session.execute(
+                        select(
+                            AiopsIncident.path,
+                            AiopsIncident.status_code,
+                            AiopsIncident.top_contributing_features,
+                        )
+                        .select_from(AiopsIncident)
+                        .where(
+                            *prev_conditions,
+                            AiopsIncident.path.in_(target_paths),
+                        )
+                        .order_by(AiopsIncident.timestamp_utc.desc(), AiopsIncident.id.desc())
+                        .limit(MAX_PATTERN_BASELINE_SCAN + 1)
+                    ).all()
+
+                    baseline_partial = len(prev_proj_rows) > MAX_PATTERN_BASELINE_SCAN
+                    if baseline_partial:
+                        prev_proj_rows = prev_proj_rows[:MAX_PATTERN_BASELINE_SCAN]
+
+                    counts: dict[tuple[str, str, str], int] = {}
+                    for p_path, p_sc, p_feats in prev_proj_rows:
+                        sig_key, _, _, _ = _build_pattern_signature(
+                            p_path,
+                            p_sc,
+                            p_feats,
+                        )
+                        if sig_key in target_sig_set:
+                            counts[sig_key] = counts.get(sig_key, 0) + 1
+                    return counts, baseline_partial
+
+                return _aggregate_incident_patterns(
+                    current_records=current_records,
+                    service_map=service_map,
+                    service_attribution_available=True,
+                    storage_mode=dialect_name,
+                    total_matching_current=total_matching_current,
+                    previous_total_count=previous_total_count,
+                    previous_signature_counts_fn=_load_sql_previous_sig_counts,
+                    window_info=window_info,
+                    applied_filters=applied_filters,
+                    pattern_limit=valid_limit,
+                    min_occurrences=valid_min_occ,
+                )
+        except SQLAlchemyError as exc:
+            logger.error(
+                "AIOps: Pattern aggregation database failure; falling back to memory store",
+                extra={
+                    "event": "incident_pattern_db_error",
+                    "context": {
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                    },
+                },
+            )
+
+    with _fallback_lock:
+        snapshot = list(reversed(_fallback_history))
+
+    fb_current_candidates: list[dict[str, Any]] = []
+    fb_prev_sig_counts: dict[tuple[str, str, str], int] = {}
+    fb_prev_total = 0
+
+    for rec in snapshot:
+        if not _matches_fallback_incident(rec, non_time_filters):
+            continue
+        ts_dt = _parse_optional_strict_utc_dt(rec.get("timestamp_utc"))
+        if ts_dt is None or ts_dt > ref_now:
+            continue
+
+        if cur_start <= ts_dt <= cur_end:
+            parsed_rec = _extract_valid_pattern_record(
+                incident_id=rec.get("incident_id"),
+                timestamp_value=ts_dt,
+                severity=rec.get("severity"),
+                status=rec.get("status"),
+                path=rec.get("path"),
+                status_code=rec.get("status_code"),
+                reconstruction_error=rec.get("reconstruction_error"),
+                threshold=rec.get("threshold"),
+                top_contributing_features=rec.get("top_contributing_features"),
+                ref_now=ref_now,
+                cur_start=cur_start,
+                cur_end=cur_end,
+            )
+            if parsed_rec is not None:
+                fb_current_candidates.append(parsed_rec)
+        elif prev_start <= ts_dt < prev_end:
+            fb_prev_total += 1
+            sig_key, _, _, _ = _build_pattern_signature(
+                rec.get("path"),
+                rec.get("status_code"),
+                rec.get("top_contributing_features"),
+            )
+            fb_prev_sig_counts[sig_key] = fb_prev_sig_counts.get(sig_key, 0) + 1
+
+    fb_current_candidates.sort(
+        key=lambda r: (-r["timestamp_epoch"], r["incident_id"]),
+    )
+    fb_total_matching = len(fb_current_candidates)
+    fb_sampled = fb_current_candidates[:MAX_PATTERN_SAMPLE_INCIDENTS]
+
+    return _aggregate_incident_patterns(
+        current_records=fb_sampled,
+        service_map={},
+        service_attribution_available=False,
+        storage_mode="memory_fallback",
+        total_matching_current=fb_total_matching,
+        previous_total_count=fb_prev_total,
+        previous_signature_counts_fn=lambda selected_sigs: (
+            {sig: fb_prev_sig_counts.get(sig, 0) for sig in selected_sigs},
+            True,
+        ),
+        window_info=window_info,
+        applied_filters=applied_filters,
+        pattern_limit=valid_limit,
+        min_occurrences=valid_min_occ,
     )
 
 

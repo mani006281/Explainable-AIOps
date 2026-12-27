@@ -66,6 +66,18 @@ const INCIDENT_ANALYTICS_QUERY_KEYS = [
   'endpoint_limit',
 ]
 
+const INCIDENT_PATTERNS_QUERY_KEYS = [
+  'window_days',
+  'limit',
+  'min_occurrences',
+  'status',
+  'severity',
+  'path',
+  'start_time',
+  'end_time',
+  'q',
+]
+
 const INCIDENT_LOG_QUERY_KEYS = [
   'correlation_type',
   'refresh',
@@ -101,6 +113,9 @@ const MAX_INCIDENT_QUERY_OFFSET = 10000
 const MAX_INCIDENT_PATH_LENGTH = 255
 const MAX_ANALYTICS_ENDPOINT_LIMIT = 50
 const VALID_ANALYTICS_GRANULARITIES = Object.freeze(['auto', 'hour', 'day'])
+const MAX_PATTERN_WINDOW_DAYS = 90
+const MAX_PATTERN_LIMIT = 50
+const MAX_MIN_PATTERN_OCCURRENCES = 20
 const MAX_TRIAGE_SUMMARY_LENGTH = 2000
 const MAX_RESPONSE_ACTION_LENGTH = 2000
 const MAX_OPERATOR_NOTE_LENGTH = 500
@@ -705,6 +720,36 @@ export async function fetchIncidentSummary(params = {}, options = {}) {
   return readJsonOrThrow(res)
 }
 
+function validateOptionalBoundedInt(value, { name, min, max }) {
+  if (value === undefined || value === null) return undefined
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}.`)
+  }
+  return value
+}
+
+function validateOptionalIncidentPath(value) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new Error('path must be a string.')
+  }
+  if (value.includes('\0')) {
+    throw new Error('path must not contain NUL bytes.')
+  }
+  const cleanedPath = value.trim()
+  if (cleanedPath.length > MAX_INCIDENT_PATH_LENGTH) {
+    throw new Error(
+      `path must not exceed ${MAX_INCIDENT_PATH_LENGTH} characters.`
+    )
+  }
+  return cleanedPath
+}
+
 function normalizeIncidentAnalyticsParams(params = {}) {
   if (!params || typeof params !== 'object' || Array.isArray(params)) {
     throw new Error('Incident analytics params must be an object.')
@@ -712,18 +757,11 @@ function normalizeIncidentAnalyticsParams(params = {}) {
 
   const normalized = { ...params }
 
-  if (normalized.endpoint_limit !== undefined && normalized.endpoint_limit !== null) {
-    if (
-      typeof normalized.endpoint_limit !== 'number' ||
-      !Number.isInteger(normalized.endpoint_limit) ||
-      normalized.endpoint_limit < 1 ||
-      normalized.endpoint_limit > MAX_ANALYTICS_ENDPOINT_LIMIT
-    ) {
-      throw new Error(
-        `endpoint_limit must be an integer between 1 and ${MAX_ANALYTICS_ENDPOINT_LIMIT}.`
-      )
-    }
-  }
+  validateOptionalBoundedInt(normalized.endpoint_limit, {
+    name: 'endpoint_limit',
+    min: 1,
+    max: MAX_ANALYTICS_ENDPOINT_LIMIT,
+  })
 
   if (normalized.granularity !== undefined && normalized.granularity !== null) {
     if (typeof normalized.granularity !== 'string') {
@@ -745,19 +783,48 @@ function normalizeIncidentAnalyticsParams(params = {}) {
   }
 
   if (normalized.path !== undefined && normalized.path !== null) {
-    if (typeof normalized.path !== 'string') {
-      throw new Error('path must be a string.')
+    normalized.path = validateOptionalIncidentPath(normalized.path)
+  }
+
+  return normalized
+}
+
+function normalizeIncidentPatternsParams(params = {}) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    throw new Error('Incident pattern params must be an object.')
+  }
+
+  const normalized = { ...params }
+
+  validateOptionalBoundedInt(normalized.window_days, {
+    name: 'window_days',
+    min: 1,
+    max: MAX_PATTERN_WINDOW_DAYS,
+  })
+  validateOptionalBoundedInt(normalized.limit, {
+    name: 'limit',
+    min: 1,
+    max: MAX_PATTERN_LIMIT,
+  })
+  validateOptionalBoundedInt(normalized.min_occurrences, {
+    name: 'min_occurrences',
+    min: 1,
+    max: MAX_MIN_PATTERN_OCCURRENCES,
+  })
+
+  if (normalized.path !== undefined && normalized.path !== null) {
+    normalized.path = validateOptionalIncidentPath(normalized.path)
+  }
+
+  for (const field of ['status', 'severity', 'start_time', 'end_time', 'q']) {
+    const val = normalized[field]
+    if (val === undefined || val === null) continue
+    if (typeof val !== 'string') {
+      throw new Error(`${field} must be a string.`)
     }
-    if (normalized.path.includes('\0')) {
-      throw new Error('path must not contain NUL bytes.')
+    if (val.includes('\0')) {
+      throw new Error(`${field} must not contain NUL bytes.`)
     }
-    const cleanedPath = normalized.path.trim()
-    if (cleanedPath.length > MAX_INCIDENT_PATH_LENGTH) {
-      throw new Error(
-        `path must not exceed ${MAX_INCIDENT_PATH_LENGTH} characters.`
-      )
-    }
-    normalized.path = cleanedPath
   }
 
   return normalized
@@ -770,6 +837,18 @@ export async function fetchIncidentAnalytics(params = {}, options = {}) {
   const url = query
     ? `${BASE_URL}/aiops/incidents/analytics?${query}`
     : `${BASE_URL}/aiops/incidents/analytics`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+export async function fetchIncidentPatterns(params = {}, options = {}) {
+  const normalized = normalizeIncidentPatternsParams(params)
+  const searchParams = buildSearchParams(normalized, INCIDENT_PATTERNS_QUERY_KEYS)
+  const query = searchParams.toString()
+  const url = query
+    ? `${BASE_URL}/aiops/incidents/patterns?${query}`
+    : `${BASE_URL}/aiops/incidents/patterns`
 
   const res = await fetchWithTimeout(url, buildRequestOptions(options))
   return readJsonOrThrow(res)
