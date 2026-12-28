@@ -5272,13 +5272,25 @@ def get_incident_investigation(
                 dialect_name = str(_active_engine.dialect.name)
 
             with _SessionLocal() as session:
+                inc_ts_select = _select_safe_utc_timestamp(
+                    AiopsIncident.timestamp_utc, dialect_name
+                )
                 target_row = (
                     session.execute(
-                        select(AiopsIncident)
-                        .options(selectinload(AiopsIncident.events))
-                        .where(AiopsIncident.incident_id == valid_id)
+                        select(
+                            AiopsIncident.incident_id,
+                            inc_ts_select,
+                            AiopsIncident.severity,
+                            AiopsIncident.status,
+                            AiopsIncident.path,
+                            AiopsIncident.status_code,
+                            AiopsIncident.response_time_ms,
+                            AiopsIncident.reconstruction_error,
+                            AiopsIncident.threshold,
+                            AiopsIncident.top_contributing_features,
+                        ).where(AiopsIncident.incident_id == valid_id)
                     )
-                    .scalar_one_or_none()
+                    .one_or_none()
                 )
                 if target_row is None:
                     raise IncidentNotFoundError(f"Incident '{valid_id}' not found.")
@@ -5298,7 +5310,7 @@ def get_incident_investigation(
                 )
                 if target_norm is None:
                     raise IncidentDatabaseError(
-                        f"Target incident '{valid_id}' has missing or future timestamp_utc."
+                        f"Target incident '{valid_id}' has missing, invalid, or future timestamp_utc."
                     )
 
                 target_dt = target_norm["timestamp_dt"]
@@ -5325,9 +5337,6 @@ def get_incident_investigation(
 
                 log_ts_select = _select_safe_utc_timestamp(
                     AiopsLog.timestamp_utc, dialect_name
-                )
-                inc_ts_select = _select_safe_utc_timestamp(
-                    AiopsIncident.timestamp_utc, dialect_name
                 )
 
                 while link_scanned < link_scan_cap and len(correlated_logs) <= valid_timeline_limit:
@@ -5757,7 +5766,44 @@ def get_incident_investigation(
                     service_attribution_available=True,
                 )
 
-                serialized_events = [_serialize_event(e) for e in (target_row.events or [])]
+                evt_ts_select = _select_safe_utc_timestamp(
+                    AiopsIncidentEvent.event_timestamp,
+                    dialect_name,
+                    label="event_timestamp",
+                )
+                event_rows = session.execute(
+                    select(
+                        AiopsIncidentEvent.event_id,
+                        AiopsIncidentEvent.incident_id,
+                        AiopsIncidentEvent.event_type,
+                        AiopsIncidentEvent.previous_status,
+                        AiopsIncidentEvent.new_status,
+                        evt_ts_select,
+                        AiopsIncidentEvent.description,
+                    )
+                    .where(AiopsIncidentEvent.incident_id == valid_id)
+                    .order_by(
+                        AiopsIncidentEvent.event_timestamp.asc(),
+                        AiopsIncidentEvent.id.asc(),
+                    )
+                ).all()
+
+                serialized_events: list[dict[str, Any]] = []
+                for evt_row in event_rows:
+                    evt_ts_dt = _parse_optional_strict_utc_dt(evt_row.event_timestamp)
+                    if evt_ts_dt is None or evt_ts_dt > ref_now:
+                        continue
+                    serialized_events.append(
+                        {
+                            "event_id": evt_row.event_id,
+                            "incident_id": evt_row.incident_id,
+                            "event_type": evt_row.event_type,
+                            "previous_status": evt_row.previous_status,
+                            "new_status": evt_row.new_status,
+                            "event_timestamp": evt_ts_dt.isoformat(),
+                            "description": evt_row.description,
+                        }
+                    )
                 timeline, total_timeline, raw_timeline_truncated = _build_investigation_timeline(
                     target=target_norm,
                     lifecycle_events=serialized_events,

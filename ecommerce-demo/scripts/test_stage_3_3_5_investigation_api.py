@@ -1873,6 +1873,131 @@ def test_group_e_safety_privacy_and_engine_safeguards() -> None:
                     f"status={st_extra} rel_ids={extra_rel_ids}",
                 )
 
+                # Test A: Corrupted target SQLite timestamp -> HTTP 503 (never 400/500 or memory_fallback)
+                tgt_bad_ts = now_ts - timedelta(hours=7)
+                with SessionLocal() as sess:
+                    _seed_incident(
+                        sess,
+                        incident_id="INC-TGT-CORRUPT-01",
+                        timestamp_utc=tgt_bad_ts,
+                        path="/corrupt-target/",
+                    )
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incidents SET timestamp_utc = '0000-invalid-target-ts' "
+                            "WHERE incident_id = 'INC-TGT-CORRUPT-01'"
+                        )
+                    )
+                    sess.commit()
+
+                with incident_store._fallback_lock:
+                    prior_fb_snapshot = copy.deepcopy(list(incident_store._fallback_history))
+                    incident_store._fallback_history.append(
+                        {
+                            "incident_id": "INC-TGT-CORRUPT-01",
+                            "timestamp_utc": tgt_bad_ts.isoformat(),
+                            "severity": "High",
+                            "status": "Open",
+                            "path": "/corrupt-target/",
+                            "status_code": 500,
+                            "response_time_ms": 1200.0,
+                            "reconstruction_error": 0.088,
+                            "threshold": 0.022,
+                            "top_contributing_features": [],
+                        }
+                    )
+                try:
+                    st_bad_tgt, body_bad_tgt, _ = await _asgi_request(
+                        "GET",
+                        "/aiops/incidents/INC-TGT-CORRUPT-01/investigation",
+                        headers=hdr,
+                    )
+                finally:
+                    with incident_store._fallback_lock:
+                        incident_store._fallback_history.clear()
+                        incident_store._fallback_history.extend(prior_fb_snapshot)
+
+                dumped_bad_tgt = json.dumps(body_bad_tgt)
+                _assert(
+                    st_bad_tgt == 503
+                    and st_bad_tgt not in (400, 500)
+                    and "timestamp_utc" in str(body_bad_tgt.get("detail", ""))
+                    and "storage_mode" not in body_bad_tgt
+                    and "memory_fallback" not in dumped_bad_tgt,
+                    "Corrupted SQLite target timestamp returns HTTP 503 (not 400/500) without triggering memory_fallback",
+                    f"status={st_bad_tgt} body={body_bad_tgt}",
+                )
+
+                # Test B: Corrupted lifecycle event SQLite timestamp -> HTTP 200, invalid event excluded, valid events kept & ordered
+                evt_base_ts = now_ts - timedelta(hours=6)
+                with SessionLocal() as sess:
+                    _seed_incident(
+                        sess,
+                        incident_id="INC-CORRUPT-EV01",
+                        timestamp_utc=evt_base_ts,
+                        path="/corrupt-event/",
+                        status="Acknowledged",
+                    )
+                    sess.add(
+                        AiopsIncidentEvent(
+                            event_id="EVT-CORRUPT-BAD1",
+                            incident_id="INC-CORRUPT-EV01",
+                            event_type="status_changed",
+                            previous_status="Open",
+                            new_status="Acknowledged",
+                            event_timestamp=evt_base_ts + timedelta(seconds=10),
+                            description="Corrupt event description MUST NOT appear",
+                        )
+                    )
+                    sess.add(
+                        AiopsIncidentEvent(
+                            event_id="EVT-CORRUPT-OK01",
+                            incident_id="INC-CORRUPT-EV01",
+                            event_type="triage_updated",
+                            previous_status="Acknowledged",
+                            new_status="Acknowledged",
+                            event_timestamp=evt_base_ts + timedelta(seconds=30),
+                            description="Valid triage note update",
+                        )
+                    )
+                    sess.flush()
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incident_events SET event_timestamp = '0000-invalid-event-ts' "
+                            "WHERE event_id = 'EVT-CORRUPT-BAD1'"
+                        )
+                    )
+                    sess.commit()
+
+                st_bad_evt, body_bad_evt, _ = await _asgi_request(
+                    "GET",
+                    "/aiops/incidents/INC-CORRUPT-EV01/investigation",
+                    params={"window_minutes": 10, "related_limit": 10, "timeline_limit": 20},
+                    headers=hdr,
+                )
+                bad_evt_tl = body_bad_evt.get("timeline") or []
+                bad_evt_ids = [item.get("item_id") for item in bad_evt_tl]
+                bad_evt_ts = [
+                    datetime.fromisoformat(item["timestamp_utc"])
+                    for item in bad_evt_tl
+                ]
+                bad_evt_facts = " ".join(
+                    (body_bad_evt.get("investigation_summary") or {}).get("observed_facts") or []
+                )
+                dumped_bad_evt = json.dumps(body_bad_evt)
+                _assert(
+                    st_bad_evt == 200
+                    and "EVT-CORRUPT-BAD1" not in bad_evt_ids
+                    and "EVT-CORRUPT-BAD1" not in dumped_bad_evt
+                    and "Corrupt event description MUST NOT appear" not in dumped_bad_evt
+                    and "EVT-CORRUPT-EV01" in bad_evt_ids
+                    and "EVT-CORRUPT-OK01" in bad_evt_ids
+                    and bad_evt_ts == sorted(bad_evt_ts)
+                    and "2 recorded lifecycle event(s)" in bad_evt_facts,
+                    "Corrupted SQLite lifecycle event timestamp returns HTTP 200, excludes bad event, preserves valid events & order",
+                    f"status={st_bad_evt} tl_ids={bad_evt_ids} facts={bad_evt_facts}",
+                )
+
         asyncio.run(_run())
 
 
