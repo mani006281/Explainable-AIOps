@@ -50,6 +50,9 @@ from app.anomaly_detection import (
 
 from app.incident_store import (
     DEFAULT_ANALYTICS_ENDPOINT_LIMIT,
+    DEFAULT_INVESTIGATION_RELATED_LIMIT,
+    DEFAULT_INVESTIGATION_TIMELINE_LIMIT,
+    DEFAULT_INVESTIGATION_WINDOW_MINUTES,
     DEFAULT_MIN_PATTERN_OCCURRENCES,
     DEFAULT_PATTERN_LIMIT,
     DEFAULT_PATTERN_WINDOW_DAYS,
@@ -65,6 +68,9 @@ from app.incident_store import (
     MAX_INCIDENT_PATH_LENGTH,
     MAX_INCIDENT_QUERY_OFFSET,
     MAX_INCIDENT_SEARCH_LENGTH,
+    MAX_INVESTIGATION_RELATED_LIMIT,
+    MAX_INVESTIGATION_TIMELINE_LIMIT,
+    MAX_INVESTIGATION_WINDOW_MINUTES,
     MAX_MIN_PATTERN_OCCURRENCES,
     MAX_OPERATOR_NOTE_LENGTH,
     MAX_PATTERN_LIMIT,
@@ -73,6 +79,7 @@ from app.incident_store import (
     MAX_TRIAGE_SUMMARY_LENGTH,
     get_incident_analytics,
     get_incident_by_id,
+    get_incident_investigation,
     get_incident_patterns,
     get_incident_summary,
     init_incident_store,
@@ -1067,6 +1074,49 @@ async def aiops_incident_logs(
         "service": "ecommerce-aiops",
         **result,
     }
+
+
+@app.get("/aiops/incidents/{incident_id}/investigation", tags=["AIOps"])
+async def aiops_incident_investigation(
+    incident_id: str,
+    window_minutes: int = Query(
+        default=DEFAULT_INVESTIGATION_WINDOW_MINUTES,
+        ge=1,
+        le=MAX_INVESTIGATION_WINDOW_MINUTES,
+    ),
+    related_limit: int = Query(
+        default=DEFAULT_INVESTIGATION_RELATED_LIMIT,
+        ge=1,
+        le=MAX_INVESTIGATION_RELATED_LIMIT,
+    ),
+    timeline_limit: int = Query(
+        default=DEFAULT_INVESTIGATION_TIMELINE_LIMIT,
+        ge=1,
+        le=MAX_INVESTIGATION_TIMELINE_LIMIT,
+    ),
+    _principal: Optional[AuthenticatedPrincipal] = Depends(
+        require_roles_if_enabled("VIEWER", "ANALYST", "ADMIN")
+    ),
+):
+    """
+    Read-only incident correlation and root-cause investigation workbench payload
+    uniting related incidents, cross-service activity, chronological UTC timeline,
+    and explainable non-causal guidance.
+    """
+    try:
+        return await asyncio.to_thread(
+            get_incident_investigation,
+            incident_id,
+            window_minutes=window_minutes,
+            related_limit=related_limit,
+            timeline_limit=timeline_limit,
+        )
+    except (InvalidIncidentIdError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IncidentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IncidentDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------

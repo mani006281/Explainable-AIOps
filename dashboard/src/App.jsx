@@ -15,15 +15,134 @@ import ChangePasswordModal from './components/ChangePasswordModal'
 import { AUTH_STATES, DASHBOARD_ROLES, useAuth } from './context/AuthContext'
 import { useDashboardData } from './hooks/useDashboardData'
 
+const VALID_PAGES = Object.freeze([
+  'overview',
+  'anomaly',
+  'incidents',
+  'explainability',
+  'logs',
+  'health',
+  'admin',
+])
+const INCIDENT_ID_PATTERN = /^[A-Za-z0-9_-]{3,64}$/
+
+function normalizeValidIncidentId(rawId) {
+  if (typeof rawId !== 'string') return null
+  const cleaned = rawId.trim()
+  if (!cleaned || cleaned.includes('\0') || !INCIDENT_ID_PATTERN.test(cleaned)) {
+    return null
+  }
+  return cleaned
+}
+
+function readUrlNavigationState(isAdmin) {
+  if (typeof window === 'undefined') {
+    return {
+      page: 'overview',
+      incidentId: null,
+      invalidIncidentError: null,
+      hadInvalidParams: false,
+    }
+  }
+
+  const params = new URLSearchParams(window.location.search)
+  const rawPage = params.get('page')
+  const rawIncidentId = params.get('incident_id')
+
+  let hadInvalidParams = false
+  let page = 'overview'
+  if (rawPage !== null) {
+    const trimmedPage = rawPage.trim().toLowerCase()
+    if (VALID_PAGES.includes(trimmedPage) && (trimmedPage !== 'admin' || isAdmin)) {
+      page = trimmedPage
+    } else {
+      hadInvalidParams = true
+    }
+  }
+
+  let incidentId = null
+  let invalidIncidentError = null
+  if (rawIncidentId !== null) {
+    const validId = normalizeValidIncidentId(rawIncidentId)
+    if (rawPage === null || page === 'explainability') {
+      page = 'explainability'
+      if (validId) {
+        incidentId = validId
+      } else {
+        hadInvalidParams = true
+        invalidIncidentError =
+          "Invalid incident_id query parameter in URL. Expected 3–64 alphanumeric, '-' or '_' characters."
+      }
+    } else {
+      // incident_id is only supported when page=explainability
+      hadInvalidParams = true
+    }
+  }
+
+  return {
+    page,
+    incidentId,
+    invalidIncidentError,
+    hadInvalidParams,
+  }
+}
+
+function buildUpdatedSearch({ page, incidentId }) {
+  const params = new URLSearchParams(window.location.search)
+  const safePage = VALID_PAGES.includes(page) ? page : 'overview'
+  params.set('page', safePage)
+  if (safePage === 'explainability' && incidentId) {
+    params.set('incident_id', incidentId)
+  } else {
+    params.delete('incident_id')
+  }
+  const query = params.toString()
+  return query ? `?${query}` : ''
+}
+
+function writeUrlNavigationState({ page, incidentId, mode = 'replace' }) {
+  if (typeof window === 'undefined' || !window.history) return
+  const nextSearch = buildUpdatedSearch({ page, incidentId })
+  const currentSearch = window.location.search || ''
+  if (nextSearch === currentSearch) return
+
+  const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash || ''}`
+  if (mode === 'push') {
+    window.history.pushState({ page, incidentId: incidentId ?? null }, '', nextUrl)
+  } else {
+    window.history.replaceState({ page, incidentId: incidentId ?? null }, '', nextUrl)
+  }
+}
+
 function AuthenticatedDashboard() {
   const { isAuthenticated, isAuthDisabled, isAdmin, role } = useAuth()
-  const [activePage, setActivePage] = useState('overview')
+  const initialNavRef = useRef(null)
+  if (initialNavRef.current === null) {
+    initialNavRef.current = readUrlNavigationState(isAdmin)
+  }
+
+  const [activePage, setActivePage] = useState(initialNavRef.current.page)
   const [selectedIncident, setSelectedIncident] = useState(null)
+  const [selectedIncidentId, setSelectedIncidentId] = useState(initialNavRef.current.incidentId)
+  const [urlIncidentError, setUrlIncidentError] = useState(
+    initialNavRef.current.invalidIncidentError
+  )
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
   const [logExplorerState, setLogExplorerState] = useState(createInitialLogExplorerState)
 
   const canChangePassword =
     isAuthenticated && !isAuthDisabled && DASHBOARD_ROLES.includes(role)
+
+  // Sanitize any invalid initial query parameters once on mount
+  useEffect(() => {
+    if (initialNavRef.current?.hadInvalidParams) {
+      writeUrlNavigationState({
+        page: initialNavRef.current.page,
+        incidentId: initialNavRef.current.incidentId,
+        mode: 'replace',
+      })
+    }
+  }, [])
 
   useEffect(() => {
     if (!canChangePassword && changePasswordOpen) {
@@ -34,26 +153,105 @@ function AuthenticatedDashboard() {
   useEffect(() => {
     if (activePage === 'admin' && !isAdmin) {
       setActivePage('overview')
+      setSelectedIncident(null)
+      setSelectedIncidentId(null)
+      setUrlIncidentError(null)
+      writeUrlNavigationState({ page: 'overview', incidentId: null, mode: 'replace' })
     }
   }, [activePage, isAdmin])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+
+    const handlePopState = () => {
+      const next = readUrlNavigationState(isAdmin)
+      setActivePage(next.page)
+      setSelectedIncidentId(next.incidentId)
+      setSelectedIncident((prev) =>
+        prev && next.incidentId && prev.incident_id === next.incidentId ? prev : null
+      )
+      setUrlIncidentError(next.invalidIncidentError)
+      if (next.hadInvalidParams) {
+        writeUrlNavigationState({
+          page: next.page,
+          incidentId: next.incidentId,
+          mode: 'replace',
+        })
+      }
+    }
+
+    window.addEventListener('popstate', handlePopState)
+    return () => {
+      window.removeEventListener('popstate', handlePopState)
+    }
+  }, [isAdmin])
 
   const dashboardData = useDashboardData()
 
   const backendOnline = !!dashboardData.health && !dashboardData.healthError
 
-  const handleSelectIncident = (incident) => {
-    setSelectedIncident(incident)
+  const handleSelectIncident = useCallback((incident) => {
+    const validId = normalizeValidIncidentId(incident?.incident_id)
+    setUrlIncidentError(null)
+    setSelectedIncident(incident ?? null)
+    setSelectedIncidentId(validId)
     setActivePage('explainability')
-  }
+    writeUrlNavigationState({
+      page: 'explainability',
+      incidentId: validId,
+      mode: 'push',
+    })
+  }, [])
+
+  const handleExplainabilitySelectId = useCallback((nextId, { historyMode = 'push' } = {}) => {
+    const validId = normalizeValidIncidentId(nextId)
+    setUrlIncidentError(null)
+    setSelectedIncident((prev) =>
+      prev && validId && prev.incident_id === validId ? prev : null
+    )
+    setSelectedIncidentId(validId)
+    writeUrlNavigationState({
+      page: 'explainability',
+      incidentId: validId,
+      mode: historyMode === 'replace' ? 'replace' : 'push',
+    })
+  }, [])
+
+  const handleClearUrlIncidentError = useCallback(() => {
+    setUrlIncidentError(null)
+  }, [])
 
   const handlePivotToLogs = useCallback((pivot) => {
     setLogExplorerState((prev) => createPivotLogExplorerState(pivot, prev))
+    setSelectedIncident(null)
+    setSelectedIncidentId(null)
+    setUrlIncidentError(null)
     setActivePage('logs')
+    writeUrlNavigationState({ page: 'logs', incidentId: null, mode: 'push' })
   }, [])
 
-  const handleNavigate = (page) => {
-    setActivePage(page)
-  }
+  const handleNavigate = useCallback(
+    (page) => {
+      const normalized = typeof page === 'string' ? page.trim().toLowerCase() : 'overview'
+      const safePage =
+        VALID_PAGES.includes(normalized) && (normalized !== 'admin' || isAdmin)
+          ? normalized
+          : 'overview'
+
+      if (safePage !== 'explainability') {
+        setSelectedIncident(null)
+        setSelectedIncidentId(null)
+        setUrlIncidentError(null)
+      }
+      setActivePage(safePage)
+      writeUrlNavigationState({
+        page: safePage,
+        incidentId: safePage === 'explainability' ? selectedIncidentId : null,
+        mode: 'push',
+      })
+    },
+    [isAdmin, selectedIncidentId]
+  )
 
   const renderPage = () => {
     switch (activePage) {
@@ -74,6 +272,10 @@ function AuthenticatedDashboard() {
           <ExplainabilityPage
             data={dashboardData}
             preSelectedIncident={selectedIncident}
+            selectedIncidentId={selectedIncidentId}
+            initialUrlIncidentError={urlIncidentError}
+            onSelectIncidentId={handleExplainabilitySelectId}
+            onClearUrlIncidentError={handleClearUrlIncidentError}
             onPivotToLogs={handlePivotToLogs}
           />
         )

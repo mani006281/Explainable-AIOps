@@ -86,6 +86,12 @@ const INCIDENT_LOG_QUERY_KEYS = [
   'offset',
 ]
 
+const INCIDENT_INVESTIGATION_QUERY_KEYS = [
+  'window_minutes',
+  'related_limit',
+  'timeline_limit',
+]
+
 const ADMIN_USER_QUERY_KEYS = [
   'include_inactive',
   'role',
@@ -116,6 +122,10 @@ const VALID_ANALYTICS_GRANULARITIES = Object.freeze(['auto', 'hour', 'day'])
 const MAX_PATTERN_WINDOW_DAYS = 90
 const MAX_PATTERN_LIMIT = 50
 const MAX_MIN_PATTERN_OCCURRENCES = 20
+const MAX_INVESTIGATION_WINDOW_MINUTES = 1440
+const MAX_INVESTIGATION_RELATED_LIMIT = 20
+const MAX_INVESTIGATION_TIMELINE_LIMIT = 100
+const INCIDENT_ID_PATTERN = /^[A-Za-z0-9_-]{3,64}$/
 const MAX_TRIAGE_SUMMARY_LENGTH = 2000
 const MAX_RESPONSE_ACTION_LENGTH = 2000
 const MAX_OPERATOR_NOTE_LENGTH = 500
@@ -858,6 +868,54 @@ export async function fetchIncidentDetail(incidentId, options = {}) {
   const cleanedId = normalizeIncidentId(incidentId)
   const encodedId = encodeURIComponent(cleanedId)
   const url = `${BASE_URL}/aiops/incidents/${encodedId}`
+
+  const res = await fetchWithTimeout(url, buildRequestOptions(options))
+  return readJsonOrThrow(res)
+}
+
+function normalizeIncidentInvestigationParams(params = {}) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    throw new Error('Incident investigation params must be an object.')
+  }
+
+  const normalized = { ...params }
+
+  validateOptionalBoundedInt(normalized.window_minutes, {
+    name: 'window_minutes',
+    min: 1,
+    max: MAX_INVESTIGATION_WINDOW_MINUTES,
+  })
+  validateOptionalBoundedInt(normalized.related_limit, {
+    name: 'related_limit',
+    min: 1,
+    max: MAX_INVESTIGATION_RELATED_LIMIT,
+  })
+  validateOptionalBoundedInt(normalized.timeline_limit, {
+    name: 'timeline_limit',
+    min: 1,
+    max: MAX_INVESTIGATION_TIMELINE_LIMIT,
+  })
+
+  return normalized
+}
+
+export async function fetchIncidentInvestigation(incidentId, params = {}, options = {}) {
+  const cleanedId = normalizeIncidentId(incidentId)
+  if (typeof incidentId !== 'string') {
+    throw new Error('incidentId must be a string.')
+  }
+  if (cleanedId.includes('\0') || !INCIDENT_ID_PATTERN.test(cleanedId)) {
+    throw new Error(
+      "Invalid incidentId format. Expected 3-64 alphanumeric, '-' or '_' characters."
+    )
+  }
+
+  const encodedId = encodeURIComponent(cleanedId)
+  const normalized = normalizeIncidentInvestigationParams(params)
+  const searchParams = buildSearchParams(normalized, INCIDENT_INVESTIGATION_QUERY_KEYS)
+  const query = searchParams.toString()
+  const basePath = `${BASE_URL}/aiops/incidents/${encodedId}/investigation`
+  const url = query ? `${basePath}?${query}` : basePath
 
   const res = await fetchWithTimeout(url, buildRequestOptions(options))
   return readJsonOrThrow(res)

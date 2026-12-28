@@ -33,7 +33,7 @@ import datetime as _dt_module
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import String, case, func, or_, select, type_coerce
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload, sessionmaker
@@ -89,6 +89,14 @@ MAX_PATTERN_SERVICE_CHUNK_SIZE: int = 500
 MAX_SUPPORTING_INCIDENTS_PER_PATTERN: int = 5
 MAX_PATTERN_BASELINE_SCAN: int = 5000
 MIN_BASELINE_COMPARISON_VOLUME: int = 3
+DEFAULT_INVESTIGATION_WINDOW_MINUTES: int = 30
+MAX_INVESTIGATION_WINDOW_MINUTES: int = 1440
+DEFAULT_INVESTIGATION_RELATED_LIMIT: int = 10
+MAX_INVESTIGATION_RELATED_LIMIT: int = 20
+DEFAULT_INVESTIGATION_TIMELINE_LIMIT: int = 50
+MAX_INVESTIGATION_TIMELINE_LIMIT: int = 100
+MAX_INVESTIGATION_CANDIDATES: int = 200
+MAX_INVESTIGATION_SERVICE_CHUNK_SIZE: int = 500
 
 _UNSET = object()
 
@@ -1156,6 +1164,20 @@ def _parse_optional_strict_utc_dt(value: Any) -> Optional[datetime]:
         return parse_iso_utc_timestamp(cleaned, param_name="timestamp_utc")
     except ValueError:
         return None
+
+
+def _select_safe_utc_timestamp(
+    column: Any,
+    dialect_name: str,
+    *,
+    label: str = "timestamp_utc",
+) -> Any:
+    """
+    Project a DateTime column as raw String on SQLite so malformed persisted
+    strings reach `_parse_optional_strict_utc_dt()` without ORM hydration crashes.
+    """
+    expr = type_coerce(column, String) if dialect_name == "sqlite" else column
+    return expr.label(label)
 
 
 def _priority_tier_for_score(score: int) -> str:
@@ -4260,6 +4282,1683 @@ def update_incident_triage(
         raise IncidentDatabaseError(
             f"Database error updating incident triage: {type(exc).__name__}"
         ) from exc
+
+
+_INVESTIGATION_REQ_KV_RE = re.compile(
+    r"\b(?:request_id|trace_id)\s*[:=]\s*['\"]?[A-Za-z0-9._-]{4,64}['\"]?",
+    re.IGNORECASE,
+)
+
+_TIMELINE_SOURCE_PRIORITY: dict[str, int] = {
+    "incident_created": 0,
+    "trace_log": 1,
+    "correlated_log": 2,
+    "related_incident": 3,
+    "target_lifecycle": 4,
+}
+
+
+def _validate_investigation_params(
+    *,
+    window_minutes: int,
+    related_limit: int,
+    timeline_limit: int,
+) -> tuple[int, int, int]:
+    """Validate strict integer bounds for `get_incident_investigation`."""
+    if isinstance(window_minutes, bool) or not isinstance(window_minutes, int):
+        raise ValueError("window_minutes must be an integer.")
+    if not (1 <= window_minutes <= MAX_INVESTIGATION_WINDOW_MINUTES):
+        raise ValueError(
+            f"window_minutes must be between 1 and {MAX_INVESTIGATION_WINDOW_MINUTES}."
+        )
+
+    if isinstance(related_limit, bool) or not isinstance(related_limit, int):
+        raise ValueError("related_limit must be an integer.")
+    if not (1 <= related_limit <= MAX_INVESTIGATION_RELATED_LIMIT):
+        raise ValueError(
+            f"related_limit must be between 1 and {MAX_INVESTIGATION_RELATED_LIMIT}."
+        )
+
+    if isinstance(timeline_limit, bool) or not isinstance(timeline_limit, int):
+        raise ValueError("timeline_limit must be an integer.")
+    if not (1 <= timeline_limit <= MAX_INVESTIGATION_TIMELINE_LIMIT):
+        raise ValueError(
+            f"timeline_limit must be between 1 and {MAX_INVESTIGATION_TIMELINE_LIMIT}."
+        )
+
+    return window_minutes, related_limit, timeline_limit
+
+
+def _sanitize_investigation_summary_text(
+    text: Any,
+    *,
+    scrub_request_ids: Sequence[str] = (),
+    max_len: int = 220,
+) -> str:
+    """
+    Sanitize timeline and investigation text so credentials, tokens, PII, and
+    raw request_id values are never leaked.
+    """
+    if text is None:
+        return ""
+    raw = re.sub(r"[\r\n\t]+", " ", str(text)).strip()
+    if not raw:
+        return ""
+    cleaned = sanitize_log_text(raw)
+    cleaned = _INVESTIGATION_REQ_KV_RE.sub("request_id=[REDACTED]", cleaned)
+    for req_token in scrub_request_ids:
+        tok = str(req_token or "").strip()
+        if len(tok) >= 4 and tok in cleaned:
+            cleaned = cleaned.replace(tok, "[REDACTED_REQUEST_ID]")
+    if len(cleaned) > max_len:
+        return cleaned[: max(0, max_len - 3)].rstrip() + "..."
+    return cleaned
+
+
+def _classify_log_correlation_type(corr_type: Any) -> tuple[bool, str]:
+    """Resolve `(is_heuristic, confidence_label)` using `CORRELATION_METADATA`."""
+    cleaned = str(corr_type or "").strip()
+    meta = CORRELATION_METADATA.get(cleaned)
+    if meta is not None:
+        return bool(meta[0]), str(meta[1])
+    return True, "Heuristic Correlation"
+
+
+def _normalize_investigation_incident_fields(
+    *,
+    incident_id: Any,
+    timestamp_value: Any,
+    severity: Any,
+    status: Any,
+    path: Any,
+    status_code: Any,
+    response_time_ms: Any,
+    reconstruction_error: Any,
+    threshold: Any,
+    top_contributing_features: Any,
+    ref_now: datetime,
+) -> Optional[dict[str, Any]]:
+    """
+    Normalize a target or sibling incident into an allow-listed dictionary,
+    excluding missing, invalid, or future timestamps (`> ref_now`).
+    """
+    if not isinstance(incident_id, str) or not incident_id.strip():
+        return None
+    ts_dt = _parse_optional_strict_utc_dt(timestamp_value)
+    if ts_dt is None or ts_dt > ref_now:
+        return None
+
+    clean_sev = severity.strip() if isinstance(severity, str) else ""
+    if clean_sev not in VALID_SEVERITIES:
+        clean_sev = DEFAULT_SEVERITY
+
+    clean_status = status.strip() if isinstance(status, str) else ""
+    if clean_status not in VALID_STATUSES:
+        clean_status = "Open"
+
+    clean_path = (
+        sanitize_log_text(path.strip())
+        if isinstance(path, str) and path.strip()
+        else "/"
+    )
+    sc = (
+        int(status_code)
+        if not isinstance(status_code, bool) and isinstance(status_code, (int, float))
+        else 0
+    )
+    rt_ms = (
+        round(max(0.0, float(response_time_ms)), 2)
+        if (
+            not isinstance(response_time_ms, bool)
+            and isinstance(response_time_ms, (int, float))
+            and math.isfinite(float(response_time_ms))
+        )
+        else None
+    )
+    recon_err = (
+        round(float(reconstruction_error), 6)
+        if (
+            not isinstance(reconstruction_error, bool)
+            and isinstance(reconstruction_error, (int, float))
+            and math.isfinite(float(reconstruction_error))
+            and float(reconstruction_error) >= 0.0
+        )
+        else None
+    )
+    thresh_val = (
+        round(float(threshold), 6)
+        if (
+            not isinstance(threshold, bool)
+            and isinstance(threshold, (int, float))
+            and math.isfinite(float(threshold))
+            and float(threshold) > 0.0
+        )
+        else None
+    )
+    error_ratio = _compute_valid_anomaly_ratio(recon_err, thresh_val)
+    primary_feature, top3_features = _extract_incident_features(
+        top_contributing_features
+    )
+
+    return {
+        "incident_id": incident_id.strip(),
+        "timestamp_dt": ts_dt,
+        "timestamp_utc": ts_dt.isoformat(),
+        "timestamp_epoch": ts_dt.timestamp(),
+        "severity": clean_sev,
+        "status": clean_status,
+        "path": clean_path,
+        "status_code": sc,
+        "response_time_ms": rt_ms,
+        "reconstruction_error": recon_err,
+        "threshold": thresh_val,
+        "error_ratio": round(error_ratio, 4) if error_ratio is not None else None,
+        "primary_feature": primary_feature,
+        "top_features": top3_features,
+    }
+
+
+def _score_related_candidates(
+    *,
+    target: dict[str, Any],
+    candidates: Sequence[dict[str, Any]],
+    window_start: Optional[datetime],
+    window_end: Optional[datetime],
+    window_minutes: int,
+    exact_req_sibling_ids: set[str],
+    shared_det_logs_by_incident: dict[str, set[str]],
+    shared_heur_logs_by_incident: dict[str, set[str]],
+    target_services: set[str],
+    service_map: dict[str, list[tuple[str, str]]],
+    service_attribution_available: bool,
+    related_limit: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Rank and deduplicate related sibling incidents using strict correlation
+    precedence:
+    1. `exact_request_id` (deterministic)
+    2. Shared correlated log with deterministic evidence on both sides
+    3. Shared attributed service or shared heuristic correlated log
+    4. `endpoint_time_window` (heuristic)
+    5. `error_proximity` (heuristic)
+    """
+    target_id = target["incident_id"]
+    target_dt = target["timestamp_dt"]
+    target_path = target["path"]
+    window_total_sec = max(1.0, float(window_minutes) * 60.0)
+
+    ranked_entries: list[tuple[tuple[float, float, float, str], dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+
+    for cand in candidates:
+        cid = cand["incident_id"]
+        if cid == target_id or cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+
+        cand_dt = cand["timestamp_dt"]
+        abs_delta_sec = abs((cand_dt - target_dt).total_seconds())
+        in_window = (
+            window_start is not None
+            and window_end is not None
+            and window_start <= cand_dt <= window_end
+        )
+        proximity_factor = max(0.0, 1.0 - (abs_delta_sec / window_total_sec))
+
+        shared_signals: list[str] = []
+        best_rank: Optional[int] = None
+        best_rel_type = ""
+        best_score = 0.0
+        best_is_heuristic = True
+        best_conf_label = ""
+
+        def _consider_tier(
+            rank: int,
+            rel_type: str,
+            score: float,
+            is_heur: bool,
+            conf_label: str,
+        ) -> None:
+            nonlocal best_rank, best_rel_type, best_score, best_is_heuristic, best_conf_label
+            if best_rank is None or rank < best_rank or (rank == best_rank and score > best_score):
+                best_rank = rank
+                best_rel_type = rel_type
+                best_score = score
+                best_is_heuristic = is_heur
+                best_conf_label = conf_label
+
+        # Tier 1: exact_request_id (deterministic)
+        if cid in exact_req_sibling_ids:
+            shared_signals.append("shared_request_id")
+            _consider_tier(
+                1,
+                "exact_request_id",
+                1.0,
+                False,
+                "Exact Request Match",
+            )
+
+        # Tier 2: Shared correlated log with deterministic evidence on both sides
+        det_logs = shared_det_logs_by_incident.get(cid)
+        if det_logs:
+            shared_signals.append(f"shared_deterministic_logs:{len(det_logs)}")
+            _consider_tier(
+                2,
+                "shared_correlated_log",
+                0.9,
+                False,
+                "Shared Deterministic Log Link",
+            )
+
+        # Tier 3a: Shared correlated log with heuristic evidence (scoped to investigation window)
+        heur_logs = shared_heur_logs_by_incident.get(cid)
+        if in_window and heur_logs:
+            shared_signals.append(f"shared_heuristic_logs:{len(heur_logs)}")
+            _consider_tier(
+                3,
+                "shared_correlated_log",
+                0.72,
+                True,
+                "Shared Heuristic Log Link",
+            )
+
+        # Tier 3b: Shared attributed service within investigation window (heuristic)
+        if service_attribution_available and in_window and target_services:
+            cand_services = {svc for svc, _ in service_map.get(cid, [])}
+            overlap_services = sorted(target_services & cand_services)
+            if overlap_services:
+                for svc_name in overlap_services[:3]:
+                    shared_signals.append(f"shared_service:{svc_name}")
+                _consider_tier(
+                    3,
+                    "shared_service",
+                    0.65,
+                    True,
+                    "Heuristic Shared Service",
+                )
+
+        # Tier 4: endpoint_time_window (heuristic)
+        if in_window and cand["path"] == target_path:
+            shared_signals.append(f"same_endpoint:{target_path}")
+            ep_score = round(0.50 + 0.14 * proximity_factor, 4)
+            _consider_tier(
+                4,
+                "endpoint_time_window",
+                ep_score,
+                True,
+                "Heuristic Endpoint & Time Match",
+            )
+
+        # Tier 5: error_proximity (heuristic)
+        is_error_incident = (
+            cand["severity"] in ("High", "Critical")
+            or cand["status_code"] == 0
+            or cand["status_code"] >= 400
+        )
+        if in_window and is_error_incident:
+            shared_signals.append("temporal_error_proximity")
+            err_score = round(0.25 + 0.24 * proximity_factor, 4)
+            _consider_tier(
+                5,
+                "error_proximity",
+                err_score,
+                True,
+                "Heuristic Error Proximity",
+            )
+
+        if best_rank is None:
+            continue
+
+        # Allow-listed sibling payload ONLY (never exposes rca_summary, response_action, or request_id)
+        item = {
+            "incident_id": cid,
+            "timestamp_utc": cand["timestamp_utc"],
+            "path": cand["path"],
+            "status_code": cand["status_code"],
+            "severity": cand["severity"],
+            "status": cand["status"],
+            "primary_feature": cand["primary_feature"],
+            "relationship_type": best_rel_type,
+            "correlation_score": round(best_score, 4),
+            "is_heuristic": best_is_heuristic,
+            "confidence_label": best_conf_label,
+            "shared_signals": sorted(set(shared_signals)),
+        }
+        sort_key = (
+            -float(item["correlation_score"]),
+            float(abs_delta_sec),
+            -float(cand["timestamp_epoch"]),
+            cid,
+        )
+        ranked_entries.append((sort_key, item))
+
+    ranked_entries.sort(key=lambda pair: pair[0])
+    total_related = len(ranked_entries)
+    bounded_related = [item for _, item in ranked_entries[:related_limit]]
+    return bounded_related, total_related
+
+
+def _build_investigation_cross_service_summary(
+    *,
+    target_id: str,
+    target_path: str,
+    related_incidents: Sequence[dict[str, Any]],
+    correlated_logs: Sequence[dict[str, Any]],
+    trace_logs: Sequence[dict[str, Any]],
+    service_map: dict[str, list[tuple[str, str]]],
+    service_attribution_available: bool,
+) -> list[dict[str, Any]]:
+    """
+    Aggregate cross-service activity across target, related incidents, and logs
+    without double-counting any `(incident_id, service)` relationship.
+    """
+    if not service_attribution_available:
+        return []
+
+    inc_svc_kind: dict[tuple[str, str], str] = {}
+    service_meta: dict[str, dict[str, Any]] = {}
+
+    def _ensure_svc(svc_name: str) -> dict[str, Any]:
+        entry = service_meta.get(svc_name)
+        if entry is None:
+            entry = {
+                "service": svc_name,
+                "is_target_service": False,
+                "correlated_log_ids": set(),
+                "trace_log_ids": set(),
+                "paths": set(),
+                "has_deterministic_evidence": False,
+            }
+            service_meta[svc_name] = entry
+        return entry
+
+    def _record_inc_svc(iid: str, svc_name: str, kind: str, ep_path: Optional[str]) -> None:
+        clean_svc = sanitize_log_text(str(svc_name or "").strip())
+        if not iid or not clean_svc:
+            return
+        pair = (iid, clean_svc)
+        prev_kind = inc_svc_kind.get(pair)
+        if prev_kind is None:
+            inc_svc_kind[pair] = kind
+        elif kind == "deterministic" and prev_kind != "deterministic":
+            inc_svc_kind[pair] = "deterministic"
+
+        entry = _ensure_svc(clean_svc)
+        if iid == target_id:
+            entry["is_target_service"] = True
+        if kind == "deterministic":
+            entry["has_deterministic_evidence"] = True
+        if isinstance(ep_path, str) and ep_path.strip():
+            entry["paths"].add(sanitize_log_text(ep_path.strip()))
+
+    for svc_name, kind in service_map.get(target_id, []):
+        _record_inc_svc(target_id, svc_name, kind, target_path)
+
+    for rel in related_incidents:
+        rel_id = rel["incident_id"]
+        rel_path = rel.get("path")
+        for svc_name, kind in service_map.get(rel_id, []):
+            _record_inc_svc(rel_id, svc_name, kind, rel_path)
+
+    for log_item in correlated_logs:
+        svc_name = sanitize_log_text(str(log_item.get("service") or "").strip())
+        if not svc_name:
+            continue
+        entry = _ensure_svc(svc_name)
+        lid = str(log_item.get("log_id") or "")
+        if lid:
+            entry["correlated_log_ids"].add(lid)
+        if log_item.get("is_heuristic") is False:
+            entry["has_deterministic_evidence"] = True
+            entry["is_target_service"] = True
+        if isinstance(log_item.get("path"), str) and log_item["path"].strip():
+            entry["paths"].add(sanitize_log_text(log_item["path"].strip()))
+
+    for trace_item in trace_logs:
+        svc_name = sanitize_log_text(str(trace_item.get("service") or "").strip())
+        if not svc_name:
+            continue
+        entry = _ensure_svc(svc_name)
+        lid = str(trace_item.get("log_id") or "")
+        if lid:
+            entry["trace_log_ids"].add(lid)
+        entry["has_deterministic_evidence"] = True
+        entry["is_target_service"] = True
+        if isinstance(trace_item.get("path"), str) and trace_item["path"].strip():
+            entry["paths"].add(sanitize_log_text(trace_item["path"].strip()))
+
+    det_counts: dict[str, int] = {}
+    heur_counts: dict[str, int] = {}
+    for (_iid, svc_name), kind in inc_svc_kind.items():
+        if kind == "deterministic":
+            det_counts[svc_name] = det_counts.get(svc_name, 0) + 1
+        else:
+            heur_counts[svc_name] = heur_counts.get(svc_name, 0) + 1
+
+    output: list[dict[str, Any]] = []
+    for svc_name, entry in service_meta.items():
+        det_c = det_counts.get(svc_name, 0)
+        heur_c = heur_counts.get(svc_name, 0)
+        total_inc_c = det_c + heur_c
+        corr_c = len(entry["correlated_log_ids"])
+        trace_c = len(entry["trace_log_ids"])
+        output.append(
+            {
+                "service": svc_name,
+                "is_target_service": entry["is_target_service"],
+                "incident_count": total_inc_c,
+                "deterministic_incident_count": det_c,
+                "heuristic_incident_count": heur_c,
+                "correlated_log_count": corr_c,
+                "trace_log_count": trace_c,
+                "attribution_type": (
+                    "deterministic" if entry["has_deterministic_evidence"] else "heuristic"
+                ),
+                "sample_paths": sorted(entry["paths"])[:10],
+            }
+        )
+
+    output.sort(
+        key=lambda item: (
+            -int(item["is_target_service"]),
+            -item["deterministic_incident_count"],
+            -item["incident_count"],
+            -(item["correlated_log_count"] + item["trace_log_count"]),
+            item["service"],
+        )
+    )
+    return output
+
+
+def _build_investigation_timeline(
+    *,
+    target: dict[str, Any],
+    lifecycle_events: Sequence[dict[str, Any]],
+    correlated_logs: Sequence[dict[str, Any]],
+    trace_logs: Sequence[dict[str, Any]],
+    related_incidents: Sequence[dict[str, Any]],
+    timeline_limit: int,
+    ref_now: datetime,
+    scrub_request_ids: Sequence[str],
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """
+    Build a chronologically sorted, privacy-safe timeline unifying incident
+    creation, lifecycle transitions, correlated logs, cross-service trace logs,
+    and related incidents.
+    """
+    raw_entries: list[tuple[tuple[float, int, str, str], dict[str, Any]]] = []
+    seen_created = False
+
+    def _add_entry(
+        *,
+        source_type: str,
+        item_id: str,
+        ts_dt: Optional[datetime],
+        service: Optional[str],
+        path: Optional[str],
+        status_code: Optional[int],
+        severity: Optional[str],
+        correlation_type: Optional[str],
+        is_heuristic: Optional[bool],
+        summary_text: str,
+    ) -> None:
+        if ts_dt is None or ts_dt > ref_now:
+            return
+        safe_summary = _sanitize_investigation_summary_text(
+            summary_text, scrub_request_ids=scrub_request_ids
+        )
+        priority = _TIMELINE_SOURCE_PRIORITY.get(source_type, 9)
+        entry = {
+            "source_type": source_type,
+            "item_id": item_id,
+            "timestamp_utc": ts_dt.isoformat(),
+            "service": sanitize_log_text(service.strip()) if isinstance(service, str) and service.strip() else None,
+            "path": sanitize_log_text(path.strip()) if isinstance(path, str) and path.strip() else None,
+            "status_code": status_code,
+            "severity": severity,
+            "correlation_type": correlation_type,
+            "is_heuristic": is_heuristic,
+            "summary": safe_summary,
+        }
+        raw_entries.append(((ts_dt.timestamp(), priority, source_type, item_id), entry))
+
+    # 1 & 2. Lifecycle events (incident_created + target_lifecycle)
+    for idx, evt in enumerate(lifecycle_events):
+        evt_ts = _parse_optional_strict_utc_dt(evt.get("event_timestamp"))
+        evt_type = str(evt.get("event_type") or "")
+        evt_id = str(evt.get("event_id") or f"EVT-{idx:03d}")
+        if evt_type == "incident_created":
+            seen_created = True
+            src_type = "incident_created"
+            desc = evt.get("description") or (
+                f"Incident {target['incident_id']} detected on {target['path']} "
+                f"(HTTP {target['status_code']}, severity {target['severity']})."
+            )
+        else:
+            src_type = "target_lifecycle"
+            prev_st = evt.get("previous_status")
+            new_st = evt.get("new_status")
+            fallback_desc = (
+                f"Lifecycle event '{evt_type}': {prev_st} -> {new_st}."
+                if prev_st and new_st
+                else f"Lifecycle event '{evt_type}'."
+            )
+            desc = evt.get("description") or fallback_desc
+
+        _add_entry(
+            source_type=src_type,
+            item_id=evt_id,
+            ts_dt=evt_ts,
+            service=None,
+            path=target["path"],
+            status_code=target["status_code"],
+            severity=target["severity"],
+            correlation_type=None,
+            is_heuristic=False,
+            summary_text=str(desc),
+        )
+
+    if not seen_created:
+        _add_entry(
+            source_type="incident_created",
+            item_id=target["incident_id"],
+            ts_dt=target["timestamp_dt"],
+            service=None,
+            path=target["path"],
+            status_code=target["status_code"],
+            severity=target["severity"],
+            correlation_type=None,
+            is_heuristic=False,
+            summary_text=(
+                f"Incident {target['incident_id']} detected on {target['path']} "
+                f"(HTTP {target['status_code']}, severity {target['severity']})."
+            ),
+        )
+
+    # 3. Correlated logs (preserve exact_request_id; defer heuristic logs shadowed by deterministic trace logs)
+    trace_log_ids = {
+        str(trace_item.get("log_id") or "")
+        for trace_item in trace_logs
+        if trace_item.get("log_id")
+    }
+    emitted_log_ids: set[str] = set()
+    for log_item in correlated_logs:
+        lid = str(log_item.get("log_id") or "")
+        if lid and lid in trace_log_ids and log_item.get("is_heuristic") is not False:
+            continue
+        if lid:
+            emitted_log_ids.add(lid)
+        log_ts = _parse_optional_strict_utc_dt(log_item.get("timestamp_utc"))
+        msg_preview = log_item.get("message") or log_item.get("error_type") or "Correlated structured log"
+        svc_prefix = f"[{log_item['service']}] " if log_item.get("service") else ""
+        _add_entry(
+            source_type="correlated_log",
+            item_id=lid or "correlated-log",
+            ts_dt=log_ts,
+            service=log_item.get("service"),
+            path=log_item.get("path"),
+            status_code=log_item.get("status_code"),
+            severity=log_item.get("severity"),
+            correlation_type=log_item.get("correlation_type"),
+            is_heuristic=log_item.get("is_heuristic"),
+            summary_text=f"{svc_prefix}{msg_preview}",
+        )
+
+    # 4. Cross-service trace logs matching target request_id (deduplicated against emitted correlated logs)
+    for trace_item in trace_logs:
+        lid = str(trace_item.get("log_id") or "")
+        if lid and lid in emitted_log_ids:
+            continue
+        if lid:
+            emitted_log_ids.add(lid)
+        trace_ts = _parse_optional_strict_utc_dt(trace_item.get("timestamp_utc"))
+        msg_preview = trace_item.get("message") or trace_item.get("event") or "Cross-service trace log"
+        svc_prefix = f"[{trace_item['service']}] " if trace_item.get("service") else ""
+        _add_entry(
+            source_type="trace_log",
+            item_id=lid or "trace-log",
+            ts_dt=trace_ts,
+            service=trace_item.get("service"),
+            path=trace_item.get("path"),
+            status_code=trace_item.get("status_code"),
+            severity=trace_item.get("severity"),
+            correlation_type="exact_request_id",
+            is_heuristic=False,
+            summary_text=f"{svc_prefix}{msg_preview}",
+        )
+
+    # 5. Related incidents
+    for rel in related_incidents:
+        rel_ts = _parse_optional_strict_utc_dt(rel.get("timestamp_utc"))
+        _add_entry(
+            source_type="related_incident",
+            item_id=rel["incident_id"],
+            ts_dt=rel_ts,
+            service=None,
+            path=rel.get("path"),
+            status_code=rel.get("status_code"),
+            severity=rel.get("severity"),
+            correlation_type=rel.get("relationship_type"),
+            is_heuristic=rel.get("is_heuristic"),
+            summary_text=(
+                f"Related incident {rel['incident_id']} on {rel.get('path')} "
+                f"({rel.get('confidence_label')}, score {rel.get('correlation_score'):.2f})."
+            ),
+        )
+
+    raw_entries.sort(key=lambda pair: pair[0])
+    total_events = len(raw_entries)
+    truncated = total_events > timeline_limit
+    sliced = [item for _, item in raw_entries[:timeline_limit]]
+    return sliced, total_events, truncated
+
+
+def _build_structured_investigation_summary(
+    *,
+    target: dict[str, Any],
+    storage_mode: str,
+    service_attribution_available: bool,
+    partial_coverage: bool,
+    has_request_id: bool,
+    lifecycle_events_count: int,
+    correlated_logs: Sequence[dict[str, Any]],
+    trace_logs: Sequence[dict[str, Any]],
+    related_incidents: Sequence[dict[str, Any]],
+    cross_service_activity: Sequence[dict[str, Any]],
+    candidate_overflow: bool,
+    timeline_truncated: bool,
+    correlated_logs_truncated: bool = False,
+    trace_logs_truncated: bool = False,
+) -> dict[str, Any]:
+    """
+    Generate deterministic, non-causal investigation guidance cleanly separating
+    observed facts, statistical signals, investigation hypotheses, and evidence gaps.
+    """
+    observed_facts: list[str] = []
+    statistical_signals: list[str] = []
+    investigation_hypotheses: list[str] = []
+    evidence_gaps: list[str] = []
+    recommended_checks: list[str] = []
+
+    def _add_unique(bucket: list[str], item: str) -> None:
+        if item and item not in bucket:
+            bucket.append(item)
+
+    # Observed facts (strictly verified telemetry & deterministic relational evidence)
+    _add_unique(
+        observed_facts,
+        f"Target incident {target['incident_id']} occurred on {target['path']} at "
+        f"{target['timestamp_utc']} with HTTP status {target['status_code']} and status '{target['status']}'.",
+    )
+    if target.get("response_time_ms") is not None:
+        _add_unique(
+            observed_facts,
+            f"Recorded response latency was {target['response_time_ms']:.2f} ms.",
+        )
+    if lifecycle_events_count > 0:
+        _add_unique(
+            observed_facts,
+            f"Audit history contains {lifecycle_events_count} recorded lifecycle event(s).",
+        )
+    if storage_mode != "memory_fallback" and has_request_id:
+        _add_unique(
+            observed_facts,
+            f"Deterministic request mapping exists ({len(trace_logs)} trace log(s) observed across request scope).",
+        )
+    det_related = [r for r in related_incidents if r.get("is_heuristic") is False]
+    heur_related = [r for r in related_incidents if r.get("is_heuristic") is True]
+    if det_related:
+        _add_unique(
+            observed_facts,
+            f"{len(det_related)} related incident(s) share deterministic request or deterministic log evidence.",
+        )
+    if correlated_logs:
+        det_log_cnt = sum(1 for item in correlated_logs if item.get("is_heuristic") is False)
+        _add_unique(
+            observed_facts,
+            f"{len(correlated_logs)} persisted correlated log link(s) found ({det_log_cnt} deterministic exact_request_id match(es)).",
+        )
+    det_services = [
+        svc["service"] for svc in cross_service_activity if svc.get("attribution_type") == "deterministic"
+    ]
+    if det_services:
+        _add_unique(
+            observed_facts,
+            f"Deterministic service attribution links activity to: {', '.join(det_services)}.",
+        )
+
+    # Statistical signals (ML deviation scores & feature rankings; non-causal)
+    if target.get("error_ratio") is not None and target.get("reconstruction_error") is not None and target.get("threshold") is not None:
+        _add_unique(
+            statistical_signals,
+            f"LSTM reconstruction error {target['reconstruction_error']:.6f} vs threshold "
+            f"{target['threshold']:.6f} ({target['error_ratio']:.2f}x ratio).",
+        )
+    if target.get("top_features"):
+        _add_unique(
+            statistical_signals,
+            f"Highest reconstruction-error contributing features: {', '.join(target['top_features'])}.",
+        )
+    same_endpoint_rel = [r for r in related_incidents if r.get("relationship_type") == "endpoint_time_window"]
+    if same_endpoint_rel:
+        _add_unique(
+            statistical_signals,
+            f"{len(same_endpoint_rel)} additional incident(s) occurred on {target['path']} within the investigation window.",
+        )
+
+    # Investigation hypotheses (explicitly heuristic & tentative)
+    if heur_related:
+        rel_types = sorted({str(r.get("relationship_type") or "") for r in heur_related if r.get("relationship_type")})
+        _add_unique(
+            investigation_hypotheses,
+            f"{len(heur_related)} candidate incident(s) show heuristic proximity ({', '.join(rel_types)}); "
+            "temporal or service overlap is an investigation lead, not proof of shared root cause.",
+        )
+    heur_services = [
+        svc["service"] for svc in cross_service_activity if svc.get("attribution_type") != "deterministic"
+    ]
+    if heur_services:
+        _add_unique(
+            investigation_hypotheses,
+            f"Heuristic log/time links suggest possible involvement of {', '.join(heur_services)}; verify request-level traces before attributing blame.",
+        )
+    if "is_http_error" in target.get("top_features", []) or target["status_code"] >= 500 or target["status_code"] == 0:
+        _add_unique(
+            investigation_hypotheses,
+            f"Server/transport failure indicators on {target['path']} may reflect downstream dependency errors or upstream gateway timeouts.",
+        )
+    if "response_time_ms" in target.get("top_features", []) or "log_response_time" in target.get("top_features", []):
+        _add_unique(
+            investigation_hypotheses,
+            f"Latency-driven anomaly features on {target['path']} suggest possible downstream saturation, slow queries, or retry queuing.",
+        )
+
+    # Evidence gaps & limitations
+    if storage_mode == "memory_fallback":
+        _add_unique(
+            evidence_gaps,
+            f"Memory fallback active (retains up to {MAX_INCIDENTS} in-memory incidents): relational request links, log links, lifecycle events, and service attribution are unavailable.",
+        )
+        if has_request_id:
+            _add_unique(
+                evidence_gaps,
+                "In-memory incident contains an unverified request_id value; relational request-ID trace records cannot be verified in memory_fallback mode.",
+            )
+    if not service_attribution_available and storage_mode != "memory_fallback":
+        _add_unique(evidence_gaps, "Service attribution was unavailable for this investigation.")
+    if storage_mode != "memory_fallback" and not has_request_id:
+        _add_unique(
+            evidence_gaps,
+            "Target incident has no persisted request_id mapping; deterministic cross-service trace reconstruction is limited.",
+        )
+    if not correlated_logs:
+        _add_unique(
+            evidence_gaps,
+            "No persisted correlated logs exist yet for this incident; only incident-level signals and window co-occurrence are available.",
+        )
+    if lifecycle_events_count == 0:
+        _add_unique(
+            evidence_gaps,
+            "No persisted audit lifecycle events were available; timeline creation time uses target timestamp_utc only.",
+        )
+    if candidate_overflow:
+        _add_unique(
+            evidence_gaps,
+            f"Candidate scan reached the {MAX_INVESTIGATION_CANDIDATES}-incident cap; additional siblings may be omitted.",
+        )
+    if correlated_logs_truncated:
+        _add_unique(
+            evidence_gaps,
+            "Persisted correlated logs exceeded the timeline limit and were truncated.",
+        )
+    if trace_logs_truncated:
+        _add_unique(
+            evidence_gaps,
+            "Cross-service request trace logs exceeded the timeline limit and were truncated.",
+        )
+    if timeline_truncated:
+        _add_unique(
+            evidence_gaps,
+            "Timeline exceeded the requested entry limit and was truncated chronologically.",
+        )
+    if partial_coverage and not evidence_gaps:
+        _add_unique(evidence_gaps, "Investigation results represent partial bounded coverage.")
+
+    # Advisory recommendations
+    if storage_mode == "memory_fallback":
+        _add_unique(
+            recommended_checks,
+            f"Restore persistent database connectivity and inspect structured logs around {target['path']} (+/- 30s) before confirming root cause.",
+        )
+    elif has_request_id and trace_logs:
+        _add_unique(
+            recommended_checks,
+            "Inspect the cross-service trace sequence in Log Explorer via the target incident's Trace pivot to confirm which service first emitted an error.",
+        )
+    elif has_request_id:
+        _add_unique(
+            recommended_checks,
+            "No structured logs matched the incident request mapping within bounds; check log ingestion coverage or expand the window.",
+        )
+    else:
+        _add_unique(
+            recommended_checks,
+            f"Inspect structured logs around {target['path']} (+/- 30s in Log Explorer) and refresh incident log correlation if authorized.",
+        )
+    if det_related or heur_related:
+        _add_unique(
+            recommended_checks,
+            "Review highest-ranked related incidents to verify whether multiple endpoints degraded from a common dependency or concurrent load spike.",
+        )
+    if target["status"] == "Open":
+        _add_unique(
+            recommended_checks,
+            "Record findings in Incident Triage Workbench once corroborated across logs before resolving.",
+        )
+
+    return {
+        "observed_facts": observed_facts,
+        "statistical_signals": statistical_signals,
+        "investigation_hypotheses": investigation_hypotheses,
+        "evidence_gaps": evidence_gaps,
+        "recommended_checks": recommended_checks,
+        "is_causal_proof": False,
+        "disclaimer": ADVISORY_DISCLAIMER,
+    }
+
+
+def _build_investigation_response(
+    *,
+    storage_mode: str,
+    partial_coverage: bool,
+    service_attribution_available: bool,
+    target: dict[str, Any],
+    has_request_id: bool,
+    window_minutes: int,
+    window_start: Optional[datetime],
+    window_end: Optional[datetime],
+    related_limit: int,
+    timeline_limit: int,
+    related_incidents: list[dict[str, Any]],
+    total_related: int,
+    cross_service_activity: list[dict[str, Any]],
+    timeline: list[dict[str, Any]],
+    total_timeline: int,
+    correlated_logs_count: int,
+    trace_logs_count: int,
+    investigation_summary: dict[str, Any],
+) -> dict[str, Any]:
+    det_links = sum(1 for item in related_incidents if item.get("is_heuristic") is False)
+    heur_links = sum(1 for item in related_incidents if item.get("is_heuristic") is True)
+    return {
+        "service": "ecommerce-aiops",
+        "storage_mode": storage_mode,
+        "partial_coverage": bool(partial_coverage),
+        "fallback_capacity": MAX_INCIDENTS if storage_mode == "memory_fallback" else None,
+        "service_attribution_available": service_attribution_available,
+        "advisory_disclaimer": ADVISORY_DISCLAIMER,
+        "is_causal_proof": False,
+        "target_incident": {
+            "incident_id": target["incident_id"],
+            "timestamp_utc": target["timestamp_utc"],
+            "severity": target["severity"],
+            "status": target["status"],
+            "path": target["path"],
+            "status_code": target["status_code"],
+            "response_time_ms": target["response_time_ms"],
+            "reconstruction_error": target["reconstruction_error"],
+            "threshold": target["threshold"],
+            "error_ratio": target["error_ratio"],
+            "primary_feature": target["primary_feature"],
+            "top_features": target["top_features"],
+            "has_request_id": has_request_id,
+        },
+        "window": {
+            "window_minutes": window_minutes,
+            "window_start_utc": window_start.isoformat() if window_start is not None else None,
+            "window_end_utc": window_end.isoformat() if window_end is not None else None,
+            "related_limit": related_limit,
+            "timeline_limit": timeline_limit,
+            "candidate_limit": MAX_INVESTIGATION_CANDIDATES,
+        },
+        "summary": {
+            "total_related_incidents": int(total_related),
+            "returned_related_incidents": len(related_incidents),
+            "deterministic_links": det_links,
+            "heuristic_links": heur_links,
+            "attributed_services_count": len(cross_service_activity),
+            "correlated_logs_count": int(correlated_logs_count),
+            "trace_logs_count": int(trace_logs_count),
+            "timeline_events_count": int(total_timeline),
+            "returned_timeline_events": len(timeline),
+        },
+        "related_incidents": related_incidents,
+        "cross_service_activity": cross_service_activity,
+        "timeline": timeline,
+        "investigation_summary": investigation_summary,
+    }
+
+
+def get_incident_investigation(
+    incident_id: str,
+    *,
+    window_minutes: int = DEFAULT_INVESTIGATION_WINDOW_MINUTES,
+    related_limit: int = DEFAULT_INVESTIGATION_RELATED_LIMIT,
+    timeline_limit: int = DEFAULT_INVESTIGATION_TIMELINE_LIMIT,
+    now_utc: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Strictly read-only, migration-free incident correlation and root-cause
+    investigation engine uniting related-incident discovery, cross-service
+    activity, chronological UTC timeline, and explainable non-causal guidance.
+    """
+    valid_id = validate_incident_id(incident_id)
+    valid_window, valid_related_limit, valid_timeline_limit = _validate_investigation_params(
+        window_minutes=window_minutes,
+        related_limit=related_limit,
+        timeline_limit=timeline_limit,
+    )
+    ref_now = (
+        _normalize_utc_dt(now_utc)
+        if now_utc is not None
+        else datetime.now(timezone.utc)
+    )
+
+    db_failed = False
+
+    if _tables_initialized:
+        try:
+            with _db_lock:
+                dialect_name = str(_active_engine.dialect.name)
+
+            with _SessionLocal() as session:
+                target_row = (
+                    session.execute(
+                        select(AiopsIncident)
+                        .options(selectinload(AiopsIncident.events))
+                        .where(AiopsIncident.incident_id == valid_id)
+                    )
+                    .scalar_one_or_none()
+                )
+                if target_row is None:
+                    raise IncidentNotFoundError(f"Incident '{valid_id}' not found.")
+
+                target_norm = _normalize_investigation_incident_fields(
+                    incident_id=target_row.incident_id,
+                    timestamp_value=target_row.timestamp_utc,
+                    severity=target_row.severity,
+                    status=target_row.status,
+                    path=target_row.path,
+                    status_code=target_row.status_code,
+                    response_time_ms=target_row.response_time_ms,
+                    reconstruction_error=target_row.reconstruction_error,
+                    threshold=target_row.threshold,
+                    top_contributing_features=target_row.top_contributing_features,
+                    ref_now=ref_now,
+                )
+                if target_norm is None:
+                    raise IncidentDatabaseError(
+                        f"Target incident '{valid_id}' has missing or future timestamp_utc."
+                    )
+
+                target_dt = target_norm["timestamp_dt"]
+                win_delta = timedelta(minutes=valid_window)
+                window_start = target_dt - win_delta
+                window_end = min(target_dt + win_delta, ref_now)
+
+                req_map = _load_incident_request_ids(session, [valid_id])
+                target_req_id = _sanitize_optional_request_id(req_map.get(valid_id))
+                scrub_tokens: list[str] = [target_req_id] if target_req_id else []
+
+                # Read target's persisted log links (never triggers correlation writes).
+                # Filter NULL/future timestamps in SQL so invalid/future rows never
+                # consume the timeline result limit, and validate in bounded chunks.
+                correlated_logs: list[dict[str, Any]] = []
+                target_det_log_ids: set[str] = set()
+                target_heur_log_ids: set[str] = set()
+                correlated_logs_truncated = False
+                candidate_overflow = False
+
+                link_batch_size = valid_timeline_limit + 1
+                link_scan_cap = MAX_INVESTIGATION_CANDIDATES
+                link_scanned = 0
+
+                log_ts_select = _select_safe_utc_timestamp(
+                    AiopsLog.timestamp_utc, dialect_name
+                )
+                inc_ts_select = _select_safe_utc_timestamp(
+                    AiopsIncident.timestamp_utc, dialect_name
+                )
+
+                while link_scanned < link_scan_cap and len(correlated_logs) <= valid_timeline_limit:
+                    fetch_limit = min(link_batch_size, link_scan_cap - link_scanned)
+                    link_chunk = session.execute(
+                        select(
+                            AiopsIncidentLogLink.correlation_type.label("correlation_type"),
+                            AiopsIncidentLogLink.correlation_score.label("correlation_score"),
+                            AiopsLog.log_id.label("log_id"),
+                            log_ts_select,
+                            AiopsLog.service.label("service"),
+                            AiopsLog.severity.label("severity"),
+                            AiopsLog.path.label("path"),
+                            AiopsLog.status_code.label("status_code"),
+                            AiopsLog.error_type.label("error_type"),
+                            AiopsLog.message.label("message"),
+                            AiopsLog.request_id.label("request_id"),
+                        )
+                        .join(AiopsLog, AiopsIncidentLogLink.log_id == AiopsLog.log_id)
+                        .where(
+                            AiopsIncidentLogLink.incident_id == valid_id,
+                            AiopsLog.timestamp_utc.isnot(None),
+                            AiopsLog.timestamp_utc <= ref_now,
+                        )
+                        .order_by(
+                            AiopsIncidentLogLink.correlation_score.desc(),
+                            AiopsLog.timestamp_utc.desc(),
+                            AiopsLog.id.desc(),
+                        )
+                        .offset(link_scanned)
+                        .limit(fetch_limit)
+                    ).all()
+
+                    if not link_chunk:
+                        break
+                    link_scanned += len(link_chunk)
+
+                    for log_row in link_chunk:
+                        log_ts_dt = _parse_optional_strict_utc_dt(log_row.timestamp_utc)
+                        if log_ts_dt is None or log_ts_dt > ref_now:
+                            continue
+                        if len(correlated_logs) >= valid_timeline_limit:
+                            correlated_logs_truncated = True
+                            break
+                        is_heur, conf_label = _classify_log_correlation_type(
+                            log_row.correlation_type
+                        )
+                        if is_heur:
+                            target_heur_log_ids.add(log_row.log_id)
+                        else:
+                            target_det_log_ids.add(log_row.log_id)
+                        if log_row.request_id:
+                            scrub_tokens.append(str(log_row.request_id))
+                        correlated_logs.append(
+                            {
+                                "log_id": log_row.log_id,
+                                "timestamp_utc": log_ts_dt.isoformat(),
+                                "service": log_row.service,
+                                "severity": log_row.severity,
+                                "path": log_row.path,
+                                "status_code": log_row.status_code,
+                                "error_type": log_row.error_type,
+                                "message": log_row.message,
+                                "correlation_type": log_row.correlation_type,
+                                "correlation_score": round(float(log_row.correlation_score), 4),
+                                "is_heuristic": is_heur,
+                                "confidence_label": conf_label,
+                            }
+                        )
+
+                    if correlated_logs_truncated or len(link_chunk) < fetch_limit:
+                        break
+
+                if not correlated_logs_truncated and link_scanned >= link_scan_cap:
+                    candidate_overflow = True
+
+                # Include target anchor_log_ids from deterministic anomaly operations
+                target_op_logs = (
+                    session.execute(
+                        select(AiopsAnomalyOperation.anchor_log_id)
+                        .where(AiopsAnomalyOperation.incident_id == valid_id)
+                        .order_by(AiopsAnomalyOperation.id.desc())
+                        .limit(MAX_INVESTIGATION_CANDIDATES + 1)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if len(target_op_logs) > MAX_INVESTIGATION_CANDIDATES:
+                    candidate_overflow = True
+                    target_op_logs = target_op_logs[:MAX_INVESTIGATION_CANDIDATES]
+                for anchor_lid in target_op_logs:
+                    if isinstance(anchor_lid, str) and anchor_lid.strip():
+                        target_det_log_ids.add(anchor_lid.strip())
+
+                # Bounded cross-service trace logs matching target_req_id
+                trace_logs: list[dict[str, Any]] = []
+                trace_logs_truncated = False
+                if target_req_id is not None:
+                    trace_batch_size = valid_timeline_limit + 1
+                    trace_scan_cap = MAX_INVESTIGATION_CANDIDATES
+                    trace_scanned = 0
+
+                    while trace_scanned < trace_scan_cap and len(trace_logs) <= valid_timeline_limit:
+                        fetch_limit = min(trace_batch_size, trace_scan_cap - trace_scanned)
+                        trace_chunk = session.execute(
+                            select(
+                                AiopsLog.log_id.label("log_id"),
+                                log_ts_select,
+                                AiopsLog.service.label("service"),
+                                AiopsLog.severity.label("severity"),
+                                AiopsLog.event.label("event"),
+                                AiopsLog.path.label("path"),
+                                AiopsLog.status_code.label("status_code"),
+                                AiopsLog.error_type.label("error_type"),
+                                AiopsLog.message.label("message"),
+                            )
+                            .where(
+                                AiopsLog.request_id == target_req_id,
+                                AiopsLog.timestamp_utc.isnot(None),
+                                AiopsLog.timestamp_utc <= ref_now,
+                            )
+                            .order_by(AiopsLog.timestamp_utc.asc(), AiopsLog.id.asc())
+                            .offset(trace_scanned)
+                            .limit(fetch_limit)
+                        ).all()
+
+                        if not trace_chunk:
+                            break
+                        trace_scanned += len(trace_chunk)
+
+                        for t_log in trace_chunk:
+                            t_log_ts = _parse_optional_strict_utc_dt(t_log.timestamp_utc)
+                            if t_log_ts is None or t_log_ts > ref_now:
+                                continue
+                            if len(trace_logs) >= valid_timeline_limit:
+                                trace_logs_truncated = True
+                                break
+                            target_det_log_ids.add(t_log.log_id)
+                            trace_logs.append(
+                                {
+                                    "log_id": t_log.log_id,
+                                    "timestamp_utc": t_log_ts.isoformat(),
+                                    "service": t_log.service,
+                                    "severity": t_log.severity,
+                                    "event": t_log.event,
+                                    "path": t_log.path,
+                                    "status_code": t_log.status_code,
+                                    "error_type": t_log.error_type,
+                                    "message": t_log.message,
+                                }
+                            )
+
+                        if trace_logs_truncated or len(trace_chunk) < fetch_limit:
+                            break
+
+                    if not trace_logs_truncated and trace_scanned >= trace_scan_cap:
+                        candidate_overflow = True
+
+                # Bounded sibling incident discovery
+                exact_req_sibling_ids: set[str] = set()
+                if target_req_id is not None:
+                    exact_req_rows = (
+                        session.execute(
+                            select(AiopsIncidentRequest.incident_id)
+                            .where(
+                                AiopsIncidentRequest.request_id == target_req_id,
+                                AiopsIncidentRequest.incident_id != valid_id,
+                            )
+                            .order_by(AiopsIncidentRequest.id.desc())
+                            .limit(MAX_INVESTIGATION_CANDIDATES + 1)
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    if len(exact_req_rows) > MAX_INVESTIGATION_CANDIDATES:
+                        candidate_overflow = True
+                        exact_req_rows = exact_req_rows[:MAX_INVESTIGATION_CANDIDATES]
+                    exact_req_sibling_ids.update(
+                        str(iid).strip()
+                        for iid in exact_req_rows
+                        if isinstance(iid, str) and iid.strip()
+                    )
+
+                    # Also recognize exact_request_id log links tied to trace logs
+                    if trace_logs:
+                        trace_lid_list = sorted({item["log_id"] for item in trace_logs})
+                        exact_link_iids = (
+                            session.execute(
+                                select(AiopsIncidentLogLink.incident_id)
+                                .where(
+                                    AiopsIncidentLogLink.incident_id != valid_id,
+                                    AiopsIncidentLogLink.correlation_type == "exact_request_id",
+                                    AiopsIncidentLogLink.log_id.in_(trace_lid_list),
+                                )
+                                .order_by(
+                                    AiopsIncidentLogLink.correlation_score.desc(),
+                                    AiopsIncidentLogLink.id.desc(),
+                                )
+                                .limit(MAX_INVESTIGATION_CANDIDATES + 1)
+                            )
+                            .scalars()
+                            .all()
+                        )
+                        if len(exact_link_iids) > MAX_INVESTIGATION_CANDIDATES:
+                            candidate_overflow = True
+                            exact_link_iids = exact_link_iids[:MAX_INVESTIGATION_CANDIDATES]
+                        exact_req_sibling_ids.update(
+                            str(iid).strip()
+                            for iid in exact_link_iids
+                            if isinstance(iid, str) and iid.strip()
+                        )
+
+                shared_det_logs_by_incident: dict[str, set[str]] = {}
+                shared_heur_logs_by_incident: dict[str, set[str]] = {}
+                all_target_log_ids = sorted(target_det_log_ids | target_heur_log_ids)
+                if all_target_log_ids:
+                    for start_idx in range(0, len(all_target_log_ids), MAX_INVESTIGATION_SERVICE_CHUNK_SIZE):
+                        log_chunk = all_target_log_ids[
+                            start_idx : start_idx + MAX_INVESTIGATION_SERVICE_CHUNK_SIZE
+                        ]
+                        sib_link_rows = session.execute(
+                            select(
+                                AiopsIncidentLogLink.incident_id,
+                                AiopsIncidentLogLink.log_id,
+                                AiopsIncidentLogLink.correlation_type,
+                            )
+                            .where(
+                                AiopsIncidentLogLink.incident_id != valid_id,
+                                AiopsIncidentLogLink.log_id.in_(log_chunk),
+                            )
+                            .order_by(
+                                AiopsIncidentLogLink.correlation_score.desc(),
+                                AiopsIncidentLogLink.id.desc(),
+                            )
+                            .limit(MAX_INVESTIGATION_CANDIDATES + 1)
+                        ).all()
+                        if len(sib_link_rows) > MAX_INVESTIGATION_CANDIDATES:
+                            candidate_overflow = True
+                            sib_link_rows = sib_link_rows[:MAX_INVESTIGATION_CANDIDATES]
+                        for sib_iid, lid, corr_type in sib_link_rows:
+                            if not isinstance(sib_iid, str) or not sib_iid.strip():
+                                continue
+                            clean_sib = sib_iid.strip()
+                            sib_is_heur, _ = _classify_log_correlation_type(corr_type)
+                            target_was_det = lid in target_det_log_ids
+                            if target_was_det and not sib_is_heur:
+                                shared_det_logs_by_incident.setdefault(clean_sib, set()).add(lid)
+                            else:
+                                shared_heur_logs_by_incident.setdefault(clean_sib, set()).add(lid)
+
+                        sib_op_rows = session.execute(
+                            select(
+                                AiopsAnomalyOperation.incident_id,
+                                AiopsAnomalyOperation.anchor_log_id,
+                            )
+                            .where(
+                                AiopsAnomalyOperation.incident_id != valid_id,
+                                AiopsAnomalyOperation.anchor_log_id.in_(log_chunk),
+                            )
+                            .order_by(AiopsAnomalyOperation.id.desc())
+                            .limit(MAX_INVESTIGATION_CANDIDATES + 1)
+                        ).all()
+                        if len(sib_op_rows) > MAX_INVESTIGATION_CANDIDATES:
+                            candidate_overflow = True
+                            sib_op_rows = sib_op_rows[:MAX_INVESTIGATION_CANDIDATES]
+                        for sib_iid, anchor_lid in sib_op_rows:
+                            if not isinstance(sib_iid, str) or not sib_iid.strip():
+                                continue
+                            clean_sib = sib_iid.strip()
+                            if anchor_lid in target_det_log_ids:
+                                shared_det_logs_by_incident.setdefault(clean_sib, set()).add(anchor_lid)
+                            else:
+                                shared_heur_logs_by_incident.setdefault(clean_sib, set()).add(anchor_lid)
+
+                # Load bounded window candidates using safe allow-listed column projection
+                win_rows = session.execute(
+                    select(
+                        AiopsIncident.incident_id,
+                        inc_ts_select,
+                        AiopsIncident.severity,
+                        AiopsIncident.status,
+                        AiopsIncident.path,
+                        AiopsIncident.status_code,
+                        AiopsIncident.response_time_ms,
+                        AiopsIncident.reconstruction_error,
+                        AiopsIncident.threshold,
+                        AiopsIncident.top_contributing_features,
+                    )
+                    .select_from(AiopsIncident)
+                    .where(
+                        AiopsIncident.incident_id != valid_id,
+                        AiopsIncident.timestamp_utc.isnot(None),
+                        AiopsIncident.timestamp_utc >= window_start,
+                        AiopsIncident.timestamp_utc <= window_end,
+                    )
+                    .order_by(AiopsIncident.timestamp_utc.desc(), AiopsIncident.id.desc())
+                    .limit(MAX_INVESTIGATION_CANDIDATES + 1)
+                ).all()
+
+                if len(win_rows) > MAX_INVESTIGATION_CANDIDATES:
+                    candidate_overflow = True
+                    win_rows = win_rows[:MAX_INVESTIGATION_CANDIDATES]
+
+                win_by_id: dict[str, dict[str, Any]] = {}
+                window_candidates: list[dict[str, Any]] = []
+                for row in win_rows:
+                    norm_c = _normalize_investigation_incident_fields(
+                        incident_id=row.incident_id,
+                        timestamp_value=row.timestamp_utc,
+                        severity=row.severity,
+                        status=row.status,
+                        path=row.path,
+                        status_code=row.status_code,
+                        response_time_ms=row.response_time_ms,
+                        reconstruction_error=row.reconstruction_error,
+                        threshold=row.threshold,
+                        top_contributing_features=row.top_contributing_features,
+                        ref_now=ref_now,
+                    )
+                    if norm_c is not None and norm_c["incident_id"] not in win_by_id:
+                        win_by_id[norm_c["incident_id"]] = norm_c
+                        window_candidates.append(norm_c)
+
+                # Prioritize deterministic siblings first (exact_request_id, then deterministic shared logs)
+                # Never pull heuristic-only siblings from outside [window_start, window_end]
+                det_req_list = sorted(exact_req_sibling_ids - {valid_id})
+                det_log_list = sorted(
+                    set(shared_det_logs_by_incident.keys())
+                    - exact_req_sibling_ids
+                    - {valid_id}
+                )
+                all_det_priority_ids = [*det_req_list, *det_log_list]
+                if len(all_det_priority_ids) > MAX_INVESTIGATION_CANDIDATES:
+                    candidate_overflow = True
+                prioritized_det_ids = all_det_priority_ids[:MAX_INVESTIGATION_CANDIDATES]
+
+                missing_det_ids = [iid for iid in prioritized_det_ids if iid not in win_by_id]
+                det_by_id: dict[str, dict[str, Any]] = {}
+                for iid in prioritized_det_ids:
+                    if iid in win_by_id:
+                        det_by_id[iid] = win_by_id[iid]
+
+                if missing_det_ids:
+                    extra_rows = session.execute(
+                        select(
+                            AiopsIncident.incident_id,
+                            inc_ts_select,
+                            AiopsIncident.severity,
+                            AiopsIncident.status,
+                            AiopsIncident.path,
+                            AiopsIncident.status_code,
+                            AiopsIncident.response_time_ms,
+                            AiopsIncident.reconstruction_error,
+                            AiopsIncident.threshold,
+                            AiopsIncident.top_contributing_features,
+                        )
+                        .select_from(AiopsIncident)
+                        .where(AiopsIncident.incident_id.in_(missing_det_ids))
+                        .order_by(AiopsIncident.timestamp_utc.desc(), AiopsIncident.id.desc())
+                    ).all()
+                    for row in extra_rows:
+                        norm_c = _normalize_investigation_incident_fields(
+                            incident_id=row.incident_id,
+                            timestamp_value=row.timestamp_utc,
+                            severity=row.severity,
+                            status=row.status,
+                            path=row.path,
+                            status_code=row.status_code,
+                            response_time_ms=row.response_time_ms,
+                            reconstruction_error=row.reconstruction_error,
+                            threshold=row.threshold,
+                            top_contributing_features=row.top_contributing_features,
+                            ref_now=ref_now,
+                        )
+                        if norm_c is not None:
+                            det_by_id[norm_c["incident_id"]] = norm_c
+
+                # Merge deterministically while strictly enforcing total candidate_map <= 200
+                candidate_map: dict[str, dict[str, Any]] = {}
+                for iid in prioritized_det_ids:
+                    if iid in det_by_id and len(candidate_map) < MAX_INVESTIGATION_CANDIDATES:
+                        candidate_map[iid] = det_by_id[iid]
+
+                for w_cand in window_candidates:
+                    wid = w_cand["incident_id"]
+                    if wid in candidate_map:
+                        continue
+                    if len(candidate_map) >= MAX_INVESTIGATION_CANDIDATES:
+                        candidate_overflow = True
+                        break
+                    candidate_map[wid] = w_cand
+
+                all_candidate_list = list(candidate_map.values())
+                service_map = _load_pattern_services_sql(
+                    session,
+                    [valid_id, *candidate_map.keys()],
+                )
+                target_services = {svc for svc, _ in service_map.get(valid_id, [])}
+                target_services.update(
+                    sanitize_log_text(str(item["service"]).strip())
+                    for item in [*correlated_logs, *trace_logs]
+                    if isinstance(item.get("service"), str) and item["service"].strip()
+                )
+
+                related_incidents, total_related = _score_related_candidates(
+                    target=target_norm,
+                    candidates=all_candidate_list,
+                    window_start=window_start,
+                    window_end=window_end,
+                    window_minutes=valid_window,
+                    exact_req_sibling_ids=exact_req_sibling_ids,
+                    shared_det_logs_by_incident=shared_det_logs_by_incident,
+                    shared_heur_logs_by_incident=shared_heur_logs_by_incident,
+                    target_services=target_services,
+                    service_map=service_map,
+                    service_attribution_available=True,
+                    related_limit=valid_related_limit,
+                )
+
+                cross_service_activity = _build_investigation_cross_service_summary(
+                    target_id=valid_id,
+                    target_path=target_norm["path"],
+                    related_incidents=related_incidents,
+                    correlated_logs=correlated_logs,
+                    trace_logs=trace_logs,
+                    service_map=service_map,
+                    service_attribution_available=True,
+                )
+
+                serialized_events = [_serialize_event(e) for e in (target_row.events or [])]
+                timeline, total_timeline, raw_timeline_truncated = _build_investigation_timeline(
+                    target=target_norm,
+                    lifecycle_events=serialized_events,
+                    correlated_logs=correlated_logs,
+                    trace_logs=trace_logs,
+                    related_incidents=related_incidents,
+                    timeline_limit=valid_timeline_limit,
+                    ref_now=ref_now,
+                    scrub_request_ids=scrub_tokens,
+                )
+
+                effective_timeline_truncated = bool(
+                    raw_timeline_truncated
+                    or correlated_logs_truncated
+                    or trace_logs_truncated
+                )
+                partial_cov = bool(
+                    candidate_overflow
+                    or effective_timeline_truncated
+                )
+                inv_summary = _build_structured_investigation_summary(
+                    target=target_norm,
+                    storage_mode=dialect_name,
+                    service_attribution_available=True,
+                    partial_coverage=partial_cov,
+                    has_request_id=target_req_id is not None,
+                    lifecycle_events_count=len(serialized_events),
+                    correlated_logs=correlated_logs,
+                    trace_logs=trace_logs,
+                    related_incidents=related_incidents,
+                    cross_service_activity=cross_service_activity,
+                    candidate_overflow=candidate_overflow,
+                    timeline_truncated=raw_timeline_truncated,
+                    correlated_logs_truncated=correlated_logs_truncated,
+                    trace_logs_truncated=trace_logs_truncated,
+                )
+
+                return _build_investigation_response(
+                    storage_mode=dialect_name,
+                    partial_coverage=partial_cov,
+                    service_attribution_available=True,
+                    target=target_norm,
+                    has_request_id=target_req_id is not None,
+                    window_minutes=valid_window,
+                    window_start=window_start,
+                    window_end=window_end,
+                    related_limit=valid_related_limit,
+                    timeline_limit=valid_timeline_limit,
+                    related_incidents=related_incidents,
+                    total_related=total_related,
+                    cross_service_activity=cross_service_activity,
+                    timeline=timeline,
+                    total_timeline=total_timeline,
+                    correlated_logs_count=len(correlated_logs),
+                    trace_logs_count=len(trace_logs),
+                    investigation_summary=inv_summary,
+                )
+        except (IncidentNotFoundError, InvalidIncidentIdError, IncidentDatabaseError):
+            raise
+        except SQLAlchemyError as exc:
+            db_failed = True
+            logger.error(
+                "AIOps: Investigation database failure; attempting in-memory fallback",
+                extra={
+                    "event": "incident_investigation_db_error",
+                    "context": {
+                        "incident_id": valid_id,
+                        "error_type": type(exc).__name__,
+                    },
+                },
+            )
+
+    # Bounded memory_fallback implementation using real _fallback_lock & _fallback_history
+    with _fallback_lock:
+        snapshot = list(reversed(_fallback_history))
+
+    raw_target = next(
+        (
+            rec
+            for rec in snapshot
+            if isinstance(rec, dict) and str(rec.get("incident_id") or "").strip() == valid_id
+        ),
+        None,
+    )
+    if raw_target is None:
+        if db_failed:
+            raise IncidentDatabaseError(
+                "Persistent incident store is unavailable for incident investigation."
+            )
+        raise IncidentNotFoundError(f"Incident '{valid_id}' not found.")
+
+    target_fb = _normalize_investigation_incident_fields(
+        incident_id=raw_target.get("incident_id"),
+        timestamp_value=raw_target.get("timestamp_utc"),
+        severity=raw_target.get("severity"),
+        status=raw_target.get("status"),
+        path=raw_target.get("path"),
+        status_code=raw_target.get("status_code"),
+        response_time_ms=raw_target.get("response_time_ms"),
+        reconstruction_error=raw_target.get("reconstruction_error"),
+        threshold=raw_target.get("threshold"),
+        top_contributing_features=raw_target.get("top_contributing_features"),
+        ref_now=ref_now,
+    )
+    if target_fb is None:
+        raise IncidentDatabaseError(
+            f"Target fallback incident '{valid_id}' has missing, invalid, or future timestamp_utc."
+        )
+
+    fb_dt = target_fb["timestamp_dt"]
+    fb_delta = timedelta(minutes=valid_window)
+    fb_start = fb_dt - fb_delta
+    fb_end = min(fb_dt + fb_delta, ref_now)
+    fb_has_req_id = _sanitize_optional_request_id(raw_target.get("request_id")) is not None
+
+    fb_candidates: list[dict[str, Any]] = []
+    for rec in snapshot:
+        if not isinstance(rec, dict):
+            continue
+        norm_c = _normalize_investigation_incident_fields(
+            incident_id=rec.get("incident_id"),
+            timestamp_value=rec.get("timestamp_utc"),
+            severity=rec.get("severity"),
+            status=rec.get("status"),
+            path=rec.get("path"),
+            status_code=rec.get("status_code"),
+            response_time_ms=rec.get("response_time_ms"),
+            reconstruction_error=rec.get("reconstruction_error"),
+            threshold=rec.get("threshold"),
+            top_contributing_features=rec.get("top_contributing_features"),
+            ref_now=ref_now,
+        )
+        if norm_c is None or norm_c["incident_id"] == valid_id:
+            continue
+        if fb_start <= norm_c["timestamp_dt"] <= fb_end:
+            fb_candidates.append(norm_c)
+
+    # In memory_fallback, never fabricate deterministic request/service relationships
+    fb_related, fb_total_related = _score_related_candidates(
+        target=target_fb,
+        candidates=fb_candidates[:MAX_INVESTIGATION_CANDIDATES],
+        window_start=fb_start,
+        window_end=fb_end,
+        window_minutes=valid_window,
+        exact_req_sibling_ids=set(),
+        shared_det_logs_by_incident={},
+        shared_heur_logs_by_incident={},
+        target_services=set(),
+        service_map={},
+        service_attribution_available=False,
+        related_limit=valid_related_limit,
+    )
+    fb_scrub = (
+        [str(raw_target.get("request_id"))]
+        if isinstance(raw_target.get("request_id"), str)
+        else []
+    )
+    fb_timeline, fb_total_timeline, fb_timeline_truncated = _build_investigation_timeline(
+        target=target_fb,
+        lifecycle_events=[],
+        correlated_logs=[],
+        trace_logs=[],
+        related_incidents=fb_related,
+        timeline_limit=valid_timeline_limit,
+        ref_now=ref_now,
+        scrub_request_ids=fb_scrub,
+    )
+    fb_summary = _build_structured_investigation_summary(
+        target=target_fb,
+        storage_mode="memory_fallback",
+        service_attribution_available=False,
+        partial_coverage=True,
+        has_request_id=fb_has_req_id,
+        lifecycle_events_count=0,
+        correlated_logs=[],
+        trace_logs=[],
+        related_incidents=fb_related,
+        cross_service_activity=[],
+        candidate_overflow=False,
+        timeline_truncated=fb_timeline_truncated,
+    )
+    return _build_investigation_response(
+        storage_mode="memory_fallback",
+        partial_coverage=True,
+        service_attribution_available=False,
+        target=target_fb,
+        has_request_id=fb_has_req_id,
+        window_minutes=valid_window,
+        window_start=fb_start,
+        window_end=fb_end,
+        related_limit=valid_related_limit,
+        timeline_limit=valid_timeline_limit,
+        related_incidents=fb_related,
+        total_related=fb_total_related,
+        cross_service_activity=[],
+        timeline=fb_timeline,
+        total_timeline=fb_total_timeline,
+        correlated_logs_count=0,
+        trace_logs_count=0,
+        investigation_summary=fb_summary,
+    )
 
 
 def get_incident_count() -> int:
