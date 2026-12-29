@@ -18,6 +18,7 @@ const TIMELINE_LIMIT_OPTIONS = Object.freeze([25, 50, 100])
 const DEFAULT_WINDOW_MINUTES = 30
 const DEFAULT_RELATED_LIMIT = 10
 const DEFAULT_TIMELINE_LIMIT = 50
+const DEFAULT_INCIDENT_FALLBACK_CAPACITY = 100
 
 const DEFAULT_ADVISORY_DISCLAIMER =
   'Statistical signals and temporal correlations are investigation leads, not proven causal root causes.'
@@ -553,8 +554,7 @@ export default function IncidentInvestigationPanel({
           {/* Advisory Disclaimer */}
           <div className="disclaimer-box" role="note">
             <strong>⚠ Advisory Notice (is_causal_proof: {String(isCausalProof)}):</strong>{' '}
-            {advisoryDisclaimer} Correlations and statistical signals are investigation leads, not
-            proven causal root causes.
+            {advisoryDisclaimer}
           </div>
 
           {/* Memory Fallback & Partial Coverage Warnings */}
@@ -563,7 +563,7 @@ export default function IncidentInvestigationPanel({
               <span>
                 <strong>⚠ Memory Fallback Active:</strong> Persistent relational storage is
                 unavailable. In-memory buffer retains up to{' '}
-                {formatCount(data?.fallback_capacity ?? 50)} recent incidents; relational request
+                {formatCount(data?.fallback_capacity ?? DEFAULT_INCIDENT_FALLBACK_CAPACITY)} recent incidents; relational request
                 links, log links, lifecycle events, and service attribution are unavailable and
                 historical coverage is incomplete.
               </span>
