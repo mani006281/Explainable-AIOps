@@ -30,9 +30,9 @@ from types import SimpleNamespace
 from typing import Callable
 from unittest.mock import patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import create_engine, event, func, select
+from sqlalchemy import create_engine, event, func, inspect, select
 from sqlalchemy.pool import NullPool
 
 ECOMMERCE_ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +41,7 @@ if str(ECOMMERCE_ROOT) not in sys.path:
 
 import app.anomaly_detection as anomaly_detection
 import app.auth as auth
+from app.auth import AuthenticatedPrincipal
 import app.database as app_db
 import app.incident_store as incident_store
 import app.log_anomaly_pipeline as pipeline
@@ -535,6 +536,30 @@ def test_disabled_auth_compatibility_and_auth_route_enforcement() -> None:
                             str(resp),
                         )
 
+                # Auth-disabled compatibility: lazy persistence with refresh=false stays intact
+                _seed_incident_and_log("INC-DIS0002")
+                st_dis_lazy, body_dis_lazy, _ = await _asgi_request(
+                    fastapi_app,
+                    "GET",
+                    "/aiops/incidents/INC-DIS0002/logs",
+                    query_string="refresh=false",
+                )
+                with incident_store._SessionLocal() as s:
+                    dis_links = int(
+                        s.execute(
+                            select(func.count())
+                            .select_from(AiopsIncidentLogLink)
+                            .where(AiopsIncidentLogLink.incident_id == "INC-DIS0002")
+                        ).scalar_one()
+                    )
+                _assert(
+                    st_dis_lazy == 200
+                    and body_dis_lazy.get("refreshed") is True
+                    and dis_links >= 1,
+                    "Auth disabled preserves lazy link persistence on GET /incidents/{id}/logs (refresh=false)",
+                    f"status={st_dis_lazy} refreshed={body_dis_lazy.get('refreshed')} links={dis_links}",
+                )
+
                 # Even when AIOPS_AUTH_ENABLED=false, /aiops/auth/me & /logout fail closed without valid secret/JWT
                 st_me, _, _ = await _asgi_request(fastapi_app, "GET", "/aiops/auth/me")
                 st_out, _, _ = await _asgi_request(fastapi_app, "POST", "/aiops/auth/logout")
@@ -911,8 +936,176 @@ def test_login_me_logout_and_full_rbac_matrix() -> None:
                         f"status={st_zw4} refreshed={body_zw4.get('refreshed')} total={body_zw4.get('total_count')} links={_count_zw_links()}",
                     )
 
-                    # ADMIN resolves incident & attribution recorded cleanly; historical event intact
+                    # Test 5: ADMIN lazy persistence with refresh=false -> 200, refreshed=True, links persisted
                     admin_hdr = {"Authorization": f"Bearer {tokens['ADMIN']}"}
+                    zw_adm_id = "INC-RBACZW-ADM01"
+                    _seed_incident_and_log(zw_adm_id)
+                    st_zw5, body_zw5, _ = await _asgi_request(
+                        fastapi_app,
+                        "GET",
+                        f"/aiops/incidents/{zw_adm_id}/logs",
+                        query_string="refresh=false",
+                        headers=admin_hdr,
+                    )
+                    with incident_store._SessionLocal() as s:
+                        adm_links = int(
+                            s.execute(
+                                select(func.count())
+                                .select_from(AiopsIncidentLogLink)
+                                .where(AiopsIncidentLogLink.incident_id == zw_adm_id)
+                            ).scalar_one()
+                        )
+                    _assert(
+                        st_zw5 == 200
+                        and body_zw5.get("refreshed") is True
+                        and isinstance(body_zw5.get("total_count"), int)
+                        and body_zw5["total_count"] >= 1
+                        and adm_links == body_zw5["total_count"],
+                        "ADMIN GET /incidents/{id}/logs (refresh=false) retains lazy link persistence",
+                        f"status={st_zw5} refreshed={body_zw5.get('refreshed')} links={adm_links}",
+                    )
+
+                    # Test 6: Unknown future role blocked from lazy persistence (allowlist check)
+                    zw_fut_id = "INC-RBACZW-FUT01"
+                    _seed_incident_and_log(zw_fut_id)
+                    future_principal = AuthenticatedPrincipal(
+                        principal_type="user",
+                        actor_id="usr-future-auditor",
+                        username="future_auditor",
+                        display_name="Future Auditor",
+                        role="AUDITOR",
+                    )
+                    fut_res = await app_main.aiops_incident_logs(
+                        zw_fut_id,
+                        correlation_type=None,
+                        refresh=False,
+                        window_seconds=30,
+                        limit=50,
+                        offset=0,
+                        principal=future_principal,
+                    )
+                    fut_refresh_403 = False
+                    try:
+                        await app_main.aiops_incident_logs(
+                            zw_fut_id,
+                            correlation_type=None,
+                            refresh=True,
+                            window_seconds=30,
+                            limit=50,
+                            offset=0,
+                            principal=future_principal,
+                        )
+                    except HTTPException as exc:
+                        fut_refresh_403 = exc.status_code == 403
+                    with incident_store._SessionLocal() as s:
+                        fut_links = int(
+                            s.execute(
+                                select(func.count())
+                                .select_from(AiopsIncidentLogLink)
+                                .where(AiopsIncidentLogLink.incident_id == zw_fut_id)
+                            ).scalar_one()
+                        )
+                    _assert(
+                        fut_res.get("refreshed") is False
+                        and fut_res.get("total_count") == 0
+                        and fut_refresh_403
+                        and fut_links == 0,
+                        "Unknown future role cannot trigger lazy or explicit link persistence (allowlist enforced)",
+                        f"res={fut_res} refresh_403={fut_refresh_403} links={fut_links}",
+                    )
+
+                    # Test 7 (M1): GET endpoints must never run create_all() DDL on an uninitialized DB
+                    with incident_store._db_lock:
+                        prev_inc_state = (
+                            incident_store._active_engine,
+                            incident_store._SessionLocal,
+                            incident_store._tables_initialized,
+                        )
+                    with log_ingestion._db_lock:
+                        prev_log_state = (
+                            log_ingestion._active_engine,
+                            log_ingestion._SessionLocal,
+                            log_ingestion._tables_initialized,
+                        )
+                    st_ok_before, b_ok_before, _ = await _asgi_request(
+                        fastapi_app, "GET", "/aiops/incidents", headers=viewer_hdr
+                    )
+                    expected_storage_mode = b_ok_before.get("storage_mode")
+                    uninit_dir = tempfile.TemporaryDirectory(prefix="aiops_uninit_get_")
+                    uninit_engine = _new_file_wal_engine(Path(uninit_dir.name) / "uninit.db")
+                    create_calls: list[str] = []
+
+                    def _forbid_create_all(*_args, **_kwargs):
+                        create_calls.append("create_all")
+                        raise AssertionError("create_all must not run on GET requests")
+
+                    try:
+                        incident_store.configure_incident_store(uninit_engine)
+                        log_ingestion.configure_log_store(uninit_engine)
+                        _assert(
+                            inspect(uninit_engine).get_table_names() == [],
+                            "Uninitialized test engine starts with zero tables before GET requests",
+                        )
+                        with patch.object(AiopsIncident.__table__.metadata, "create_all", side_effect=_forbid_create_all):
+                            st_u1, b_u1, _ = await _asgi_request(fastapi_app, "GET", "/aiops/incidents", headers=viewer_hdr)
+                            st_u2, b_u2, _ = await _asgi_request(
+                                fastapi_app, "GET", "/aiops/incidents", query_string="sort_by=priority", headers=viewer_hdr
+                            )
+                            st_u3, b_u3, _ = await _asgi_request(
+                                fastapi_app, "GET", "/aiops/incidents/INC-UNINIT-01", headers=viewer_hdr
+                            )
+                            st_u4, b_u4, _ = await _asgi_request(fastapi_app, "GET", "/aiops/logs", headers=viewer_hdr)
+                            st_u5, b_u5, _ = await _asgi_request(fastapi_app, "GET", "/aiops/logs/summary", headers=viewer_hdr)
+                            st_u6, b_u6, _ = await _asgi_request(
+                                fastapi_app, "GET", "/aiops/incidents/INC-UNINIT-01/logs", headers=viewer_hdr
+                            )
+                        _assert(
+                            create_calls == []
+                            and inspect(uninit_engine).get_table_names() == []
+                            and st_u1 == 200 and b_u1.get("storage_mode") == "memory_fallback"
+                            and st_u2 == 200 and b_u2.get("storage_mode") == "memory_fallback"
+                            and st_u3 == 503
+                            and st_u4 == 200 and b_u4.get("storage_mode") == "memory_fallback"
+                            and st_u5 == 200 and b_u5.get("storage_mode") == "memory_fallback"
+                            and st_u6 == 503,
+                            "GET paths execute zero DDL on uninitialized stores and degrade safely",
+                            f"create_calls={create_calls} tables={inspect(uninit_engine).get_table_names()} "
+                            f"statuses={(st_u1, st_u2, st_u3, st_u4, st_u5, st_u6)} "
+                            f"u3={b_u3} u6={b_u6}",
+                        )
+                    finally:
+                        with incident_store._db_lock:
+                            (
+                                incident_store._active_engine,
+                                incident_store._SessionLocal,
+                                incident_store._tables_initialized,
+                            ) = prev_inc_state
+                        with log_ingestion._db_lock:
+                            (
+                                log_ingestion._active_engine,
+                                log_ingestion._SessionLocal,
+                                log_ingestion._tables_initialized,
+                            ) = prev_log_state
+                        uninit_engine.dispose()
+                        uninit_dir.cleanup()
+
+                    # Verify initialized GET query paths continue working normally
+                    st_ok_after, b_ok_after, _ = await _asgi_request(
+                        fastapi_app, "GET", "/aiops/incidents", headers=viewer_hdr
+                    )
+                    _assert(
+                        st_ok_before == 200
+                        and isinstance(expected_storage_mode, str)
+                        and expected_storage_mode not in ("", "memory_fallback")
+                        and st_ok_after == 200
+                        and b_ok_after.get("storage_mode") == expected_storage_mode,
+                        "Initialized GET /aiops/incidents works normally after M1 DDL guard",
+                        f"before_status={st_ok_before} expected_storage_mode={expected_storage_mode} "
+                        f"after_status={st_ok_after} after_storage_mode={b_ok_after.get('storage_mode')} body={b_ok_after}",
+                    )
+
+                    # ADMIN resolves incident & attribution recorded cleanly; historical event intact
+                    # (admin_hdr already bound above)
                     st_ad_patch, body_ad_patch, _ = await _asgi_request(
                         fastapi_app,
                         "PATCH",

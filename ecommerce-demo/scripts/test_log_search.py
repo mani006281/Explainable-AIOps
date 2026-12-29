@@ -637,6 +637,8 @@ def run_tests() -> int:
             finally:
                 log_ingestion.configure_log_store(test_engine)
                 incident_store.configure_incident_store(test_engine)
+                log_ingestion.init_log_store()
+                incident_store.init_incident_store()
                 conc_engine.dispose()
 
         # Incident logs pagination + unknown / malformed incident validation

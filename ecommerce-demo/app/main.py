@@ -1053,7 +1053,7 @@ async def aiops_incident_logs(
             detail="Insufficient permissions to refresh incident log correlations.",
         )
 
-    allow_lazy_persist = not (principal is not None and principal.role == "VIEWER")
+    allow_lazy_persist = principal is None or principal.role in ("ANALYST", "ADMIN")
 
     try:
         result = await asyncio.to_thread(

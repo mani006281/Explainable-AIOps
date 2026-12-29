@@ -28,7 +28,7 @@ from typing import Any, Optional
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -1080,6 +1080,50 @@ def test_group_f_compatibility() -> None:
                     and "not found" in str(body_miss.get("detail", "")).lower(),
                     "Patterns route coexists cleanly with analytics, summary, list, and /{incident_id} detail/404 routes",
                     f"statuses={(st_pat, st_ana, st_sum, st_lst, st_det, st_miss)}",
+                )
+
+                # M2: Corrupted SQLite timestamp strings do not raise ORM ValueError in /patterns
+                with SessionLocal() as sess:
+                    _seed_incident_with_telemetry(
+                        sess,
+                        incident_id="INC-COMP-CORRUPT-1",
+                        timestamp_utc=now_ts - timedelta(minutes=8),
+                        path="/orders/",
+                    )
+                    _seed_incident_with_telemetry(
+                        sess,
+                        incident_id="INC-COMP-CORRUPT-2",
+                        timestamp_utc=now_ts - timedelta(minutes=6),
+                        path="/orders/",
+                    )
+                    sess.flush()
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incidents SET timestamp_utc = '2026-12-25T11:55:00-corrupt-ts' "
+                            "WHERE incident_id = 'INC-COMP-CORRUPT-1'"
+                        )
+                    )
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incidents SET timestamp_utc = '0000-invalid-ts' "
+                            "WHERE incident_id = 'INC-COMP-CORRUPT-2'"
+                        )
+                    )
+                    sess.commit()
+
+                st_pat_cor, body_pat_cor, _ = await _asgi_request(
+                    "GET", "/aiops/incidents/patterns", headers=hdr
+                )
+                dumped_pat_cor = json.dumps(body_pat_cor)
+                patterns_cor = body_pat_cor.get("patterns") or []
+                _assert(
+                    st_pat_cor == 200
+                    and len(patterns_cor) == 1
+                    and patterns_cor[0].get("occurrence_count") == 2
+                    and "INC-COMP-CORRUPT-1" not in dumped_pat_cor
+                    and "INC-COMP-CORRUPT-2" not in dumped_pat_cor,
+                    "GET /aiops/incidents/patterns degrades cleanly when SQLite rows contain corrupted timestamps",
+                    f"status={st_pat_cor} patterns={patterns_cor}",
                 )
 
         asyncio.run(_run())

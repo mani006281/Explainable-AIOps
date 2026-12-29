@@ -1928,6 +1928,22 @@ def test_group_e_safety_privacy_and_engine_safeguards() -> None:
                     f"status={st_bad_tgt} body={body_bad_tgt}",
                 )
 
+                # M2: GET /aiops/incidents/{incident_id} also fails closed cleanly (503, not 400/500)
+                st_det_bad_tgt, body_det_bad_tgt, _ = await _asgi_request(
+                    "GET",
+                    "/aiops/incidents/INC-TGT-CORRUPT-01",
+                    headers=hdr,
+                )
+                dumped_det_bad_tgt = json.dumps(body_det_bad_tgt)
+                _assert(
+                    st_det_bad_tgt == 503
+                    and st_det_bad_tgt not in (400, 500)
+                    and "timestamp_utc" in str(body_det_bad_tgt.get("detail", ""))
+                    and "memory_fallback" not in dumped_det_bad_tgt,
+                    "GET /aiops/incidents/{id} returns HTTP 503 (not 400/500) on corrupted SQLite target timestamp",
+                    f"status={st_det_bad_tgt} body={body_det_bad_tgt}",
+                )
+
                 # Test B: Corrupted lifecycle event SQLite timestamp -> HTTP 200, invalid event excluded, valid events kept & ordered
                 evt_base_ts = now_ts - timedelta(hours=6)
                 with SessionLocal() as sess:
@@ -1996,6 +2012,25 @@ def test_group_e_safety_privacy_and_engine_safeguards() -> None:
                     and "2 recorded lifecycle event(s)" in bad_evt_facts,
                     "Corrupted SQLite lifecycle event timestamp returns HTTP 200, excludes bad event, preserves valid events & order",
                     f"status={st_bad_evt} tl_ids={bad_evt_ids} facts={bad_evt_facts}",
+                )
+
+                # M2: GET /aiops/incidents/{incident_id} also skips malformed event timestamps & preserves valid events
+                st_det_bad_evt, body_det_bad_evt, _ = await _asgi_request(
+                    "GET",
+                    "/aiops/incidents/INC-CORRUPT-EV01",
+                    headers=hdr,
+                )
+                det_events = ((body_det_bad_evt.get("incident") or {}).get("events")) or []
+                det_event_ids = [ev.get("event_id") for ev in det_events]
+                dumped_det_bad_evt = json.dumps(body_det_bad_evt)
+                _assert(
+                    st_det_bad_evt == 200
+                    and "EVT-CORRUPT-BAD1" not in det_event_ids
+                    and "Corrupt event description MUST NOT appear" not in dumped_det_bad_evt
+                    and "EVT-CORRUPT-OK01" in det_event_ids
+                    and len(det_events) == 2,
+                    "GET /aiops/incidents/{id} skips corrupted lifecycle event timestamp and keeps valid events",
+                    f"status={st_det_bad_evt} event_ids={det_event_ids}",
                 )
 
         asyncio.run(_run())

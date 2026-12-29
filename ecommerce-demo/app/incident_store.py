@@ -428,33 +428,96 @@ def _load_bounded_correlated_logs_for_guidance(
     return items
 
 
-def _serialize_incident(
-    incident: AiopsIncident,
-    include_events: bool = False,
+def _build_serialized_incident_payload(
+    row: Any,
+    *,
+    timestamp_utc: Optional[str],
+    updated_at: Optional[str],
+    events: Optional[list[dict]] = None,
     request_id: Optional[str] = None,
 ) -> dict:
     payload = {
-        "incident_id": incident.incident_id,
-        "timestamp_utc": _format_dt(incident.timestamp_utc),
-        "updated_at": _format_dt(incident.updated_at),
-        "severity": incident.severity,
-        "status": incident.status,
-        "path": incident.path,
-        "status_code": incident.status_code,
-        "response_time_ms": round(float(incident.response_time_ms), 2),
-        "reconstruction_error": round(float(incident.reconstruction_error), 6),
-        "threshold": round(float(incident.threshold), 6),
-        "top_contributing_features": incident.top_contributing_features or [],
-        "rca_summary": incident.rca_summary,
-        "response_action": incident.response_action,
+        "incident_id": row.incident_id,
+        "timestamp_utc": timestamp_utc,
+        "updated_at": updated_at,
+        "severity": row.severity,
+        "status": row.status,
+        "path": row.path,
+        "status_code": row.status_code,
+        "response_time_ms": round(float(row.response_time_ms), 2),
+        "reconstruction_error": round(float(row.reconstruction_error), 6),
+        "threshold": round(float(row.threshold), 6),
+        "top_contributing_features": row.top_contributing_features or [],
+        "rca_summary": row.rca_summary,
+        "response_action": row.response_action,
         "request_id": request_id,
         "explanation": EXPLANATION_TEXT,
         "persisted": True,
         "storage_backend": "postgresql",
     }
-    if include_events:
-        payload["events"] = [_serialize_event(e) for e in (incident.events or [])]
+    if events is not None:
+        payload["events"] = events
     return payload
+
+
+def _select_safe_incident_columns(dialect_name: str) -> tuple[Any, ...]:
+    """Select allow-listed `AiopsIncident` columns with SQLite-safe UTC string coercion."""
+    return (
+        AiopsIncident.id,
+        AiopsIncident.incident_id,
+        _select_safe_utc_timestamp(
+            AiopsIncident.timestamp_utc, dialect_name, label="timestamp_utc"
+        ),
+        _select_safe_utc_timestamp(
+            AiopsIncident.updated_at, dialect_name, label="updated_at"
+        ),
+        AiopsIncident.severity,
+        AiopsIncident.status,
+        AiopsIncident.path,
+        AiopsIncident.status_code,
+        AiopsIncident.response_time_ms,
+        AiopsIncident.reconstruction_error,
+        AiopsIncident.threshold,
+        AiopsIncident.top_contributing_features,
+        AiopsIncident.rca_summary,
+        AiopsIncident.response_action,
+    )
+
+
+def _serialize_incident_projection(
+    row: Any,
+    *,
+    events: Optional[list[dict]] = None,
+    request_id: Optional[str] = None,
+) -> dict:
+    ts_dt = _parse_optional_strict_utc_dt(row.timestamp_utc)
+    upd_dt = _parse_optional_strict_utc_dt(row.updated_at)
+    return _build_serialized_incident_payload(
+        row,
+        timestamp_utc=ts_dt.isoformat() if ts_dt is not None else None,
+        updated_at=upd_dt.isoformat() if upd_dt is not None else None,
+        events=events,
+        request_id=request_id,
+    )
+
+
+def _serialize_incident(
+    incident: AiopsIncident,
+    include_events: bool = False,
+    request_id: Optional[str] = None,
+) -> dict:
+    events = (
+        [_serialize_event(e) for e in (incident.events or [])]
+        if include_events
+        else None
+    )
+    return _build_serialized_incident_payload(
+        incident,
+        timestamp_utc=_format_dt(incident.timestamp_utc),
+        updated_at=_format_dt(incident.updated_at),
+        events=events,
+        request_id=request_id,
+    )
 
 
 def create_incident_record(
@@ -1725,34 +1788,36 @@ def _execute_incident_query(
     safe_offset: int,
     filters: dict[str, Any],
 ) -> tuple[list[dict], int, str]:
-    if _ensure_tables_ready():
+    if _tables_initialized:
         try:
+            with _db_lock:
+                dialect_name = str(_active_engine.dialect.name)
             conditions = _build_sql_incident_conditions(filters)
             with _SessionLocal() as session:
-                stmt = select(AiopsIncident)
+                stmt = select(*_select_safe_incident_columns(dialect_name)).select_from(
+                    AiopsIncident
+                )
                 count_stmt = select(func.count()).select_from(AiopsIncident)
                 if conditions:
                     stmt = stmt.where(*conditions)
                     count_stmt = count_stmt.where(*conditions)
 
                 total_count = int(session.execute(count_stmt).scalar_one())
-                rows = (
-                    session.execute(
-                        stmt.order_by(
-                            AiopsIncident.timestamp_utc.desc(),
-                            AiopsIncident.id.desc(),
-                        )
-                        .offset(safe_offset)
-                        .limit(clamped_limit)
+                rows = session.execute(
+                    stmt.order_by(
+                        AiopsIncident.timestamp_utc.desc(),
+                        AiopsIncident.id.desc(),
                     )
-                    .scalars()
-                    .all()
-                )
+                    .offset(safe_offset)
+                    .limit(clamped_limit)
+                ).all()
                 req_map = _load_incident_request_ids(
                     session, [r.incident_id for r in rows]
                 )
                 serialized = [
-                    _serialize_incident(r, request_id=req_map.get(r.incident_id))
+                    _serialize_incident_projection(
+                        r, request_id=req_map.get(r.incident_id)
+                    )
                     for r in rows
                 ]
                 return (serialized, total_count, "postgresql")
@@ -1818,11 +1883,15 @@ def _execute_priority_incident_query(
     now_utc = datetime.now(timezone.utc)
     is_priority_sort = sort_by == "priority"
 
-    if _ensure_tables_ready():
+    if _tables_initialized:
         try:
+            with _db_lock:
+                dialect_name = str(_active_engine.dialect.name)
             conditions = _build_sql_incident_conditions(filters)
             with _SessionLocal() as session:
-                stmt = select(AiopsIncident)
+                stmt = select(*_select_safe_incident_columns(dialect_name)).select_from(
+                    AiopsIncident
+                )
                 count_stmt = select(func.count()).select_from(AiopsIncident)
                 if conditions:
                     stmt = stmt.where(*conditions)
@@ -1834,25 +1903,21 @@ def _execute_priority_incident_query(
                     AiopsIncident.id.desc(),
                 )
                 if is_priority_sort:
-                    rows = (
-                        session.execute(ordered_stmt.limit(MAX_PRIORITY_CANDIDATES))
-                        .scalars()
-                        .all()
-                    )
+                    rows = session.execute(
+                        ordered_stmt.limit(MAX_PRIORITY_CANDIDATES)
+                    ).all()
                 else:
-                    rows = (
-                        session.execute(
-                            ordered_stmt.offset(safe_offset).limit(clamped_limit)
-                        )
-                        .scalars()
-                        .all()
-                    )
+                    rows = session.execute(
+                        ordered_stmt.offset(safe_offset).limit(clamped_limit)
+                    ).all()
 
                 req_map = _load_incident_request_ids(
                     session, [r.incident_id for r in rows]
                 )
                 serialized = [
-                    _serialize_incident(r, request_id=req_map.get(r.incident_id))
+                    _serialize_incident_projection(
+                        r, request_id=req_map.get(r.incident_id)
+                    )
                     for r in rows
                 ]
                 path_counts_24h, service_counts = _load_priority_enrichment_sql(
@@ -1868,7 +1933,8 @@ def _execute_priority_incident_query(
                 if is_priority_sort:
                     sortable: list[tuple[dict[str, Any], float, int, str]] = []
                     for row_obj, inc_dict in zip(rows, enriched):
-                        ts_epoch = _normalize_utc_dt(row_obj.timestamp_utc).timestamp()
+                        ts_dt = _parse_optional_strict_utc_dt(row_obj.timestamp_utc)
+                        ts_epoch = ts_dt.timestamp() if ts_dt is not None else float("-inf")
                         sortable.append(
                             (inc_dict, ts_epoch, int(row_obj.id), str(row_obj.incident_id))
                         )
@@ -2310,11 +2376,7 @@ def _truncate_bucket_utc(dt: datetime, granularity: str) -> str:
 
 
 def _normalize_sql_bucket_utc(raw_bucket: Any, granularity: str) -> Optional[str]:
-    if raw_bucket is None:
-        return None
-    if isinstance(raw_bucket, datetime):
-        return _truncate_bucket_utc(raw_bucket, granularity)
-    parsed = parse_iso_utc_timestamp(str(raw_bucket), param_name="bucket_utc")
+    parsed = _parse_optional_strict_utc_dt(raw_bucket)
     if parsed is None:
         return None
     return _truncate_bucket_utc(parsed, granularity)
@@ -2346,6 +2408,45 @@ def _empty_aging_dict() -> dict[str, Any]:
         "d1_to_7d": 0,
         "over_7d": 0,
     }
+
+
+def _find_oldest_valid_unresolved_dt_sqlite(
+    session: Any,
+    *,
+    conditions: Sequence[Any],
+    dialect_name: str,
+) -> Optional[datetime]:
+    """
+    Scan all matching unresolved incidents in bounded chunks on SQLite to find
+    the earliest strictly valid UTC timestamp when aggregate MIN() is malformed.
+    """
+    chunk_size = 500
+    last_id: Optional[int] = None
+    oldest_dt: Optional[datetime] = None
+    while True:
+        stmt = (
+            select(
+                AiopsIncident.id.label("id"),
+                _select_safe_utc_timestamp(
+                    AiopsIncident.timestamp_utc, dialect_name, label="ts"
+                ),
+            )
+            .select_from(AiopsIncident)
+            .where(AiopsIncident.status.in_(("Open", "Acknowledged")), *conditions)
+        )
+        if last_id is not None:
+            stmt = stmt.where(AiopsIncident.id > last_id)
+        rows = session.execute(stmt.order_by(AiopsIncident.id.asc()).limit(chunk_size)).all()
+        if not rows:
+            break
+        for inc_pk, raw_ts in rows:
+            last_id = int(inc_pk)
+            parsed_dt = _parse_optional_strict_utc_dt(raw_ts)
+            if parsed_dt is not None and (oldest_dt is None or parsed_dt < oldest_dt):
+                oldest_dt = parsed_dt
+        if len(rows) < chunk_size:
+            break
+    return oldest_dt
 
 
 def _build_analytics_payload(
@@ -2468,8 +2569,16 @@ def get_incident_analytics(
                 agg_stmt = select(
                     func.count().label("total_incidents"),
                     triaged_expr,
-                    func.min(AiopsIncident.timestamp_utc).label("min_ts"),
-                    func.max(AiopsIncident.timestamp_utc).label("max_ts"),
+                    _select_safe_utc_timestamp(
+                        func.min(AiopsIncident.timestamp_utc),
+                        dialect_name,
+                        label="min_ts",
+                    ),
+                    _select_safe_utc_timestamp(
+                        func.max(AiopsIncident.timestamp_utc),
+                        dialect_name,
+                        label="max_ts",
+                    ),
                 ).select_from(AiopsIncident)
                 if conditions:
                     agg_stmt = agg_stmt.where(*conditions)
@@ -2477,8 +2586,8 @@ def get_incident_analytics(
 
                 total_incidents = int(agg_row.total_incidents or 0)
                 triaged_count = int(agg_row.triaged_count or 0)
-                observed_min_dt = _normalize_utc_dt(agg_row.min_ts) if agg_row.min_ts is not None else None
-                observed_max_dt = _normalize_utc_dt(agg_row.max_ts) if agg_row.max_ts is not None else None
+                observed_min_dt = _parse_optional_strict_utc_dt(agg_row.min_ts)
+                observed_max_dt = _parse_optional_strict_utc_dt(agg_row.max_ts)
 
                 resolved_granularity = _resolve_analytics_granularity(
                     requested_granularity,
@@ -2658,8 +2767,16 @@ def get_incident_analytics(
                     )
                     ttr_stmt = (
                         select(
-                            AiopsIncident.timestamp_utc,
-                            resolved_evt_subq.c.resolved_at,
+                            _select_safe_utc_timestamp(
+                                AiopsIncident.timestamp_utc,
+                                dialect_name,
+                                label="created_ts",
+                            ),
+                            _select_safe_utc_timestamp(
+                                resolved_evt_subq.c.resolved_at,
+                                dialect_name,
+                                label="resolved_ts",
+                            ),
                         )
                         .select_from(AiopsIncident)
                         .join(
@@ -2677,8 +2794,10 @@ def get_incident_analytics(
 
                     durations: list[float] = []
                     for created_ts, resolved_ts in ttr_rows:
-                        created_dt = _normalize_utc_dt(created_ts)
-                        resolved_dt = _normalize_utc_dt(resolved_ts)
+                        created_dt = _parse_optional_strict_utc_dt(created_ts)
+                        resolved_dt = _parse_optional_strict_utc_dt(resolved_ts)
+                        if created_dt is None or resolved_dt is None:
+                            continue
                         delta_sec = (resolved_dt - created_dt).total_seconds()
                         if delta_sec >= 0.0:
                             durations.append(delta_sec)
@@ -2698,7 +2817,11 @@ def get_incident_analytics(
                 aging_stmt = (
                     select(
                         func.count().label("unresolved_total"),
-                        func.min(AiopsIncident.timestamp_utc).label("oldest_ts"),
+                        _select_safe_utc_timestamp(
+                            func.min(AiopsIncident.timestamp_utc),
+                            dialect_name,
+                            label="oldest_ts",
+                        ),
                         func.coalesce(
                             func.sum(case((AiopsIncident.timestamp_utc > cut_1h, 1), else_=0)),
                             0,
@@ -2740,9 +2863,22 @@ def get_incident_analytics(
                 aging_row = session.execute(aging_stmt).one()
                 unresolved_total = int(aging_row.unresolved_total or 0)
                 oldest_open_age_seconds: Optional[float] = None
-                if unresolved_total > 0 and aging_row.oldest_ts is not None:
-                    oldest_dt = _normalize_utc_dt(aging_row.oldest_ts)
-                    oldest_open_age_seconds = round(max(0.0, (now_utc - oldest_dt).total_seconds()), 2)
+                if unresolved_total > 0:
+                    oldest_dt = (
+                        _parse_optional_strict_utc_dt(aging_row.oldest_ts)
+                        if aging_row.oldest_ts is not None
+                        else None
+                    )
+                    if oldest_dt is None and dialect_name == "sqlite":
+                        oldest_dt = _find_oldest_valid_unresolved_dt_sqlite(
+                            session,
+                            conditions=conditions,
+                            dialect_name=dialect_name,
+                        )
+                    if oldest_dt is not None:
+                        oldest_open_age_seconds = round(
+                            max(0.0, (now_utc - oldest_dt).total_seconds()), 2
+                        )
 
                 aging_dict = {
                     "unresolved_total": unresolved_total,
@@ -3790,10 +3926,13 @@ def get_incident_patterns(
                     or 0
                 )
 
+                inc_ts_select = _select_safe_utc_timestamp(
+                    AiopsIncident.timestamp_utc, dialect_name
+                )
                 sample_stmt = (
                     select(
                         AiopsIncident.incident_id,
-                        AiopsIncident.timestamp_utc,
+                        inc_ts_select,
                         AiopsIncident.severity,
                         AiopsIncident.status,
                         AiopsIncident.path,
@@ -3976,26 +4115,77 @@ def get_incident_by_id(incident_id: str) -> dict:
     """
     valid_id = validate_incident_id(incident_id)
 
-    if not _ensure_tables_ready():
+    if not _tables_initialized:
         raise IncidentDatabaseError("Persistent incident store is unavailable.")
 
     try:
+        with _db_lock:
+            dialect_name = str(_active_engine.dialect.name)
+
         with _SessionLocal() as session:
             row = (
                 session.execute(
-                    select(AiopsIncident)
-                    .options(selectinload(AiopsIncident.events))
+                    select(*_select_safe_incident_columns(dialect_name))
+                    .select_from(AiopsIncident)
                     .where(AiopsIncident.incident_id == valid_id)
                 )
-                .scalar_one_or_none()
+                .one_or_none()
             )
             if row is None:
                 raise IncidentNotFoundError(f"Incident '{valid_id}' not found.")
 
+            if _parse_optional_strict_utc_dt(row.timestamp_utc) is None:
+                raise IncidentDatabaseError(
+                    f"Incident '{valid_id}' has missing or invalid timestamp_utc."
+                )
+
+            evt_ts_select = _select_safe_utc_timestamp(
+                AiopsIncidentEvent.event_timestamp,
+                dialect_name,
+                label="event_timestamp",
+            )
+            event_rows = session.execute(
+                select(
+                    AiopsIncidentEvent.event_id,
+                    AiopsIncidentEvent.incident_id,
+                    AiopsIncidentEvent.event_type,
+                    AiopsIncidentEvent.previous_status,
+                    AiopsIncidentEvent.new_status,
+                    evt_ts_select,
+                    AiopsIncidentEvent.description,
+                    AiopsIncidentEvent.actor_id,
+                    AiopsIncidentEvent.actor_role,
+                )
+                .where(AiopsIncidentEvent.incident_id == valid_id)
+                .order_by(
+                    AiopsIncidentEvent.event_timestamp.asc(),
+                    AiopsIncidentEvent.id.asc(),
+                )
+            ).all()
+
+            serialized_events: list[dict[str, Any]] = []
+            for evt_row in event_rows:
+                evt_ts_dt = _parse_optional_strict_utc_dt(evt_row.event_timestamp)
+                if evt_ts_dt is None:
+                    continue
+                serialized_events.append(
+                    {
+                        "event_id": evt_row.event_id,
+                        "incident_id": evt_row.incident_id,
+                        "event_type": evt_row.event_type,
+                        "previous_status": evt_row.previous_status,
+                        "new_status": evt_row.new_status,
+                        "event_timestamp": evt_ts_dt.isoformat(),
+                        "description": evt_row.description,
+                        "actor_id": evt_row.actor_id,
+                        "actor_role": evt_row.actor_role,
+                    }
+                )
+
             req_map = _load_incident_request_ids(session, [row.incident_id])
-            payload = _serialize_incident(
+            payload = _serialize_incident_projection(
                 row,
-                include_events=True,
+                events=serialized_events,
                 request_id=req_map.get(row.incident_id),
             )
             corr_logs = _load_bounded_correlated_logs_for_guidance(
@@ -4008,7 +4198,7 @@ def get_incident_by_id(incident_id: str) -> dict:
                 correlated_logs=corr_logs,
             )
             return payload
-    except (IncidentNotFoundError, InvalidIncidentIdError):
+    except (IncidentNotFoundError, InvalidIncidentIdError, IncidentDatabaseError):
         raise
     except SQLAlchemyError as exc:
         logger.error(

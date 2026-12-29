@@ -29,7 +29,7 @@ from typing import Any, Optional
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -1303,6 +1303,59 @@ def test_group_10_api_sorting_and_rbac() -> None:
                     and st_ad == 200,
                     "RBAC enforces 401 for unauthenticated/API-key and 200 for VIEWER/ANALYST/ADMIN",
                     f"unauth={st_unauth} key={st_key} an={st_an} ad={st_ad}",
+                )
+
+                # M2: Corrupted SQLite timestamp_utc degrades cleanly in priority and chronological queries
+                with SessionLocal() as sess:
+                    _seed_sql_incident(
+                        sess,
+                        incident_id="INC-API-CORRUPT-01",
+                        timestamp_utc=_FIXED_NOW - timedelta(minutes=5),
+                        severity="High",
+                        status="Open",
+                        path="/corrupt-priority/",
+                        reconstruction_error=0.12,
+                        threshold=0.025,
+                    )
+                    sess.flush()
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incidents SET timestamp_utc = '0000-invalid-ts' "
+                            "WHERE incident_id = 'INC-API-CORRUPT-01'"
+                        )
+                    )
+                    sess.commit()
+
+                with patch("app.incident_store.datetime", _FixedDateTime):
+                    st_cp, body_cp, _ = await _asgi_request(
+                        "GET",
+                        "/aiops/incidents",
+                        params={"sort_by": "priority", "limit": 20},
+                        headers=viewer_hdr,
+                    )
+                    st_cc, body_cc, _ = await _asgi_request(
+                        "GET",
+                        "/aiops/incidents",
+                        params={"include_priority": "true", "limit": 20},
+                        headers=viewer_hdr,
+                    )
+                cp_map = {it["incident_id"]: it for it in body_cp.get("incidents", [])}
+                cc_map = {it["incident_id"]: it for it in body_cc.get("incidents", [])}
+                cp_item = cp_map.get("INC-API-CORRUPT-01") or {}
+                cc_item = cc_map.get("INC-API-CORRUPT-01") or {}
+                _assert(
+                    st_cp == 200
+                    and st_cc == 200
+                    and "INC-API-CORRUPT-01" in cp_map
+                    and "INC-API-CORRUPT-01" in cc_map
+                    and cp_item.get("timestamp_utc") is None
+                    and cc_item.get("timestamp_utc") is None
+                    and "unresolved_age" in (cp_item.get("priority") or {}).get("evidence_missing", [])
+                    and "unresolved_age" in (cc_item.get("priority") or {}).get("evidence_missing", [])
+                    and body_cp.get("incidents", [])[0].get("incident_id") == "INC-API-006"
+                    and body_cc.get("incidents", [])[0].get("incident_id") == "INC-API-001",
+                    "Priority and chronological incident queries tolerate corrupted SQLite timestamp_utc without 500",
+                    f"st={(st_cp, st_cc)} cp_item={cp_item}",
                 )
 
         asyncio.run(_run())

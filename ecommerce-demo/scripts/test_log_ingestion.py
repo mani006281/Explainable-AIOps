@@ -328,6 +328,10 @@ def run_tests() -> int:
 
             engine_b = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
             log_ingestion.configure_log_store(engine_b)
+            _assert(
+                log_ingestion.init_log_store() is True,
+                "init_log_store() succeeds after simulated restart",
+            )
             reloaded, reloaded_total, reloaded_mode = log_ingestion.fetch_logs(limit=10)
             _assert(
                 reloaded_mode == "postgresql"
@@ -340,6 +344,7 @@ def run_tests() -> int:
 
         # Re-bind back to isolated in-memory engine for fallback test
         log_ingestion.configure_log_store(test_engine)
+        log_ingestion.init_log_store()
 
         # 7. Simulated SQLAlchemy OperationalError & bounded memory fallback (maxlen=500)
         print("\n[7] OperationalError fallback & bounded deque(maxlen=500)")

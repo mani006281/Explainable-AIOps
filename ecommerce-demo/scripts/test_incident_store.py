@@ -187,7 +187,20 @@ def run_tests() -> int:
 
         # 10. Existing API response compatibility
         print("\n[10] FastAPI endpoint compatibility")
-        api_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity=None, _principal=None))
+        api_list = asyncio.run(
+            aiops_incidents(
+                limit=100,
+                offset=0,
+                status=None,
+                severity=None,
+                start_time=None,
+                end_time=None,
+                q=None,
+                sort_by="timestamp_utc",
+                include_priority=False,
+                _principal=None,
+            )
+        )
         required_keys = {
             "service",
             "incident_count",
@@ -387,13 +400,39 @@ def run_tests() -> int:
 
         # 13. Status & severity filtering on GET /aiops/incidents
         print("\n[13] Incident listing filters (status & severity)")
-        resolved_list = asyncio.run(aiops_incidents(limit=100, offset=0, status="Resolved", severity=None, _principal=None))
+        resolved_list = asyncio.run(
+            aiops_incidents(
+                limit=100,
+                offset=0,
+                status="Resolved",
+                severity=None,
+                start_time=None,
+                end_time=None,
+                q=None,
+                sort_by="timestamp_utc",
+                include_priority=False,
+                _principal=None,
+            )
+        )
         _assert(
             resolved_list["incident_count"] == 2
             and all(i["status"] == "Resolved" for i in resolved_list["incidents"]),
             "status='Resolved' filter returns only Resolved incidents",
         )
-        crit_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity="Critical", _principal=None))
+        crit_list = asyncio.run(
+            aiops_incidents(
+                limit=100,
+                offset=0,
+                status=None,
+                severity="Critical",
+                start_time=None,
+                end_time=None,
+                q=None,
+                sort_by="timestamp_utc",
+                include_priority=False,
+                _principal=None,
+            )
+        )
         expected_critical_ids = {inc1["incident_id"], inc2["incident_id"], inc_direct["incident_id"]}
         actual_critical_ids = {i["incident_id"] for i in crit_list["incidents"]}
         _assert(
@@ -402,7 +441,20 @@ def run_tests() -> int:
             and all(i["severity"] == "Critical" for i in crit_list["incidents"]),
             "severity='Critical' filter returns all and only Critical incidents",
         )
-        low_list = asyncio.run(aiops_incidents(limit=100, offset=0, status=None, severity="Low", _principal=None))
+        low_list = asyncio.run(
+            aiops_incidents(
+                limit=100,
+                offset=0,
+                status=None,
+                severity="Low",
+                start_time=None,
+                end_time=None,
+                q=None,
+                sort_by="timestamp_utc",
+                include_priority=False,
+                _principal=None,
+            )
+        )
         _assert(
             low_list["incident_count"] == 1
             and low_list["incidents"][0]["incident_id"] == inc3["incident_id"]
@@ -410,7 +462,20 @@ def run_tests() -> int:
             "severity='Low' filter returns only the Low severity incident",
         )
         try:
-            asyncio.run(aiops_incidents(limit=100, offset=0, status="Unknown", severity=None, _principal=None))
+            asyncio.run(
+                aiops_incidents(
+                    limit=100,
+                    offset=0,
+                    status="Unknown",
+                    severity=None,
+                    start_time=None,
+                    end_time=None,
+                    q=None,
+                    sort_by="timestamp_utc",
+                    include_priority=False,
+                    _principal=None,
+                )
+            )
             _assert(False, "Invalid status filter returns HTTP 400")
         except HTTPException as exc:
             _assert(exc.status_code == 400, "Invalid status filter returns HTTP 400")
@@ -436,6 +501,7 @@ def run_tests() -> int:
 
             engine_b = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
             configure_incident_store(engine_b)
+            _assert(init_incident_store() is True, "init_incident_store() succeeds after simulated restart")
             reloaded = get_incident_by_id(persisted_inc["incident_id"])
             _assert(reloaded["status"] == "Acknowledged", "Incident status persisted across restart")
             _assert(len(reloaded["events"]) == 2, "Audit events persisted across restart")

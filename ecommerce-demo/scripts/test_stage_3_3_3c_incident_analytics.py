@@ -29,7 +29,7 @@ from typing import Any, Optional
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -474,7 +474,7 @@ def test_group_a_and_j_empty_structure_route_order_and_rbac() -> None:
         f"analytics_idx={analytics_idx}, detail_idx={detail_idx}",
     )
 
-    with _isolated_app_environment(), _isolated_env_vars(
+    with _isolated_app_environment() as engine, _isolated_env_vars(
         {
             "AIOPS_AUTH_ENABLED": "true",
             "AIOPS_AUTH_SECRET": _SYNTHETIC_ISOLATED_TEST_JWT_SIGNING_VALUE,
@@ -572,7 +572,7 @@ def test_group_a_and_j_empty_structure_route_order_and_rbac() -> None:
 
         asyncio.run(_run_auth_enabled())
 
-    with _isolated_app_environment(), _isolated_env_vars(
+    with _isolated_app_environment() as engine, _isolated_env_vars(
         {
             "AIOPS_AUTH_ENABLED": "false",
             "AIOPS_AUTO_ANALYZE_LOGS": "false",
@@ -1401,7 +1401,7 @@ def test_group_g_incident_aging() -> None:
 def test_group_h_memory_fallback() -> None:
     print("\n[Group H] Memory Fallback Analytics Parity & Unavailability")
 
-    with _isolated_app_environment(), _isolated_env_vars(
+    with _isolated_app_environment() as engine, _isolated_env_vars(
         {
             "AIOPS_AUTH_ENABLED": "true",
             "AIOPS_AUTH_SECRET": _SYNTHETIC_ISOLATED_TEST_JWT_SIGNING_VALUE,
@@ -1534,7 +1534,7 @@ def test_group_h_memory_fallback() -> None:
 def test_group_i_validation() -> None:
     print("\n[Group I] Analytics Parameter Validation & NUL Rejection")
 
-    with _isolated_app_environment(), _isolated_env_vars(
+    with _isolated_app_environment() as engine, _isolated_env_vars(
         {
             "AIOPS_AUTH_ENABLED": "true",
             "AIOPS_AUTH_SECRET": _SYNTHETIC_ISOLATED_TEST_JWT_SIGNING_VALUE,
@@ -1613,6 +1613,201 @@ def test_group_i_validation() -> None:
                     except ValueError:
                         raised = True
                     _assert(raised, f"Service validation raises ValueError for {bad_label}")
+
+                # M2: Corrupted SQLite timestamp_utc and event_timestamp degrade cleanly in GET /aiops/incidents/analytics
+                SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+                now_ts = datetime.now(timezone.utc)
+                with SessionLocal() as sess:
+                    _seed_sql_incident(
+                        sess,
+                        incident_id="INC-ANA-CORR-OK1",
+                        timestamp_utc=now_ts - timedelta(minutes=25),
+                        severity="High",
+                        status="Open",
+                        path="/orders/",
+                    )
+                    _seed_sql_incident(
+                        sess,
+                        incident_id="INC-ANA-CORR-OK2",
+                        timestamp_utc=now_ts - timedelta(minutes=20),
+                        updated_at=now_ts - timedelta(minutes=5),
+                        severity="Critical",
+                        status="Resolved",
+                        path="/orders/",
+                        extra_events=[
+                            {
+                                "event_type": "status_changed",
+                                "previous_status": "Open",
+                                "new_status": "Resolved",
+                                "event_timestamp": now_ts - timedelta(minutes=5),
+                                "description": "Valid resolution event",
+                            }
+                        ],
+                    )
+                    _seed_sql_incident(
+                        sess,
+                        incident_id="INC-ANA-CORR-BADEV",
+                        timestamp_utc=now_ts - timedelta(minutes=15),
+                        updated_at=now_ts - timedelta(minutes=2),
+                        severity="Medium",
+                        status="Resolved",
+                        path="/checkout/",
+                        extra_events=[
+                            {
+                                "event_type": "status_changed",
+                                "previous_status": "Open",
+                                "new_status": "Resolved",
+                                "event_timestamp": now_ts - timedelta(minutes=2),
+                                "description": "Corrupt resolution event ts",
+                            }
+                        ],
+                    )
+                    _seed_sql_incident(
+                        sess,
+                        incident_id="INC-ANA-CORR-BADTS",
+                        timestamp_utc=now_ts - timedelta(minutes=10),
+                        severity="High",
+                        status="Open",
+                        path="/payments/",
+                    )
+                    sess.flush()
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incidents SET timestamp_utc = '0000-invalid-ts' "
+                            "WHERE incident_id = 'INC-ANA-CORR-BADTS'"
+                        )
+                    )
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incident_events SET event_timestamp = '0000-invalid-event-ts' "
+                            "WHERE incident_id = 'INC-ANA-CORR-BADEV' AND new_status = 'Resolved'"
+                        )
+                    )
+                    sess.commit()
+
+                st_ana_cor, body_ana_cor, _ = await _asgi_request(
+                    "GET", "/aiops/incidents/analytics", headers=hdr
+                )
+                ov_cor = body_ana_cor.get("overview") or {}
+                res_cor = body_ana_cor.get("resolution") or {}
+                ag_cor = body_ana_cor.get("aging") or {}
+                _assert(
+                    st_ana_cor == 200
+                    and st_ana_cor not in (400, 500)
+                    and ov_cor.get("total_incidents") == 4
+                    and res_cor.get("resolved_total") == 2
+                    and res_cor.get("measured_resolved_count") == 1
+                    and ag_cor.get("unresolved_total") == 2
+                    and isinstance(ag_cor.get("oldest_open_age_seconds"), (int, float))
+                    and 1400.0 <= float(ag_cor["oldest_open_age_seconds"]) <= 1700.0,
+                    "GET /aiops/incidents/analytics degrades cleanly on corrupted SQLite timestamp_utc and event_timestamp rows",
+                    f"status={st_ana_cor} ov={ov_cor} res={res_cor} ag={ag_cor}",
+                )
+
+                # When all unresolved incidents have malformed timestamps, oldest_open_age_seconds is None
+                with SessionLocal() as sess:
+                    _seed_sql_incident(
+                        sess,
+                        incident_id="INC-ANA-ALLBAD-1",
+                        timestamp_utc=now_ts - timedelta(minutes=12),
+                        severity="High",
+                        status="Open",
+                        path="/only-corrupt/",
+                    )
+                    _seed_sql_incident(
+                        sess,
+                        incident_id="INC-ANA-ALLBAD-2",
+                        timestamp_utc=now_ts - timedelta(minutes=8),
+                        severity="Medium",
+                        status="Acknowledged",
+                        path="/only-corrupt/",
+                    )
+                    sess.flush()
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incidents SET timestamp_utc = '0000-invalid-a' "
+                            "WHERE incident_id = 'INC-ANA-ALLBAD-1'"
+                        )
+                    )
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incidents SET timestamp_utc = '1111-invalid-b' "
+                            "WHERE incident_id = 'INC-ANA-ALLBAD-2'"
+                        )
+                    )
+                    sess.commit()
+
+                st_allbad, body_allbad, _ = await _asgi_request(
+                    "GET",
+                    "/aiops/incidents/analytics",
+                    params={"path": "/only-corrupt/"},
+                    headers=hdr,
+                )
+                ag_allbad = body_allbad.get("aging") or {}
+                _assert(
+                    st_allbad == 200
+                    and (body_allbad.get("overview") or {}).get("total_incidents") == 2
+                    and ag_allbad.get("unresolved_total") == 2
+                    and ag_allbad.get("oldest_open_age_seconds") is None,
+                    "GET /aiops/incidents/analytics returns oldest_open_age_seconds=None when all unresolved timestamps are malformed",
+                    f"status={st_allbad} body={body_allbad}",
+                )
+
+                # Scanning past > MAX_TTR_MEASUREMENT_SAMPLES malformed rows still finds valid unresolved timestamp
+                bulk_bad_count = incident_store.MAX_TTR_MEASUREMENT_SAMPLES + 5
+                with SessionLocal() as sess:
+                    sess.bulk_insert_mappings(
+                        AiopsIncident,
+                        [
+                            {
+                                "incident_id": f"INC-ANA-BULKBAD-{i:05d}",
+                                "timestamp_utc": now_ts - timedelta(minutes=5),
+                                "updated_at": now_ts - timedelta(minutes=5),
+                                "severity": "Medium",
+                                "path": "/many-corrupt/",
+                                "status_code": 500,
+                                "response_time_ms": 1200.0,
+                                "reconstruction_error": 0.08,
+                                "threshold": 0.025899,
+                                "top_contributing_features": [],
+                                "status": "Open",
+                            }
+                            for i in range(bulk_bad_count)
+                        ],
+                    )
+                    sess.flush()
+                    sess.execute(
+                        text(
+                            "UPDATE aiops_incidents SET timestamp_utc = '0000-invalid-bulk' "
+                            "WHERE path = '/many-corrupt/'"
+                        )
+                    )
+                    _seed_sql_incident(
+                        sess,
+                        incident_id="INC-ANA-BULK-VALID",
+                        timestamp_utc=now_ts - timedelta(minutes=30),
+                        severity="High",
+                        status="Open",
+                        path="/many-corrupt/",
+                    )
+                    sess.commit()
+
+                st_many, body_many, _ = await _asgi_request(
+                    "GET",
+                    "/aiops/incidents/analytics",
+                    params={"path": "/many-corrupt/"},
+                    headers=hdr,
+                )
+                ag_many = body_many.get("aging") or {}
+                _assert(
+                    st_many == 200
+                    and (body_many.get("overview") or {}).get("total_incidents") == bulk_bad_count + 1
+                    and ag_many.get("unresolved_total") == bulk_bad_count + 1
+                    and isinstance(ag_many.get("oldest_open_age_seconds"), (int, float))
+                    and 1700.0 <= float(ag_many["oldest_open_age_seconds"]) <= 1900.0,
+                    "GET /aiops/incidents/analytics scans beyond MAX_TTR_MEASUREMENT_SAMPLES malformed rows to find valid oldest unresolved age",
+                    f"status={st_many} total={(body_many.get('overview') or {}).get('total_incidents')} ag={ag_many}",
+                )
 
         asyncio.run(_run())
 

@@ -1129,7 +1129,7 @@ def fetch_logs(
     clamped_limit = max(1, min(int(limit), MAX_LOG_QUERY_LIMIT))
     safe_offset = max(0, int(offset))
 
-    if _ensure_tables_ready():
+    if _tables_initialized:
         try:
             with _SessionLocal() as session:
                 total_count = int(
@@ -1721,7 +1721,7 @@ def query_logs(
     norm_sort_by, norm_sort_order = validate_sort_params(sort_by, sort_order)
     safe_limit, safe_offset = validate_pagination_params(limit, offset)
 
-    if _ensure_tables_ready():
+    if _tables_initialized:
         try:
             conditions = _build_sql_log_conditions(filters)
 
@@ -1913,7 +1913,7 @@ def get_log_summary(
         "end_time": applied_filters["end_time"],
     }
 
-    if _ensure_tables_ready():
+    if _tables_initialized:
         try:
             conditions = _build_sql_log_conditions(filters)
             with _SessionLocal() as session:
@@ -2313,7 +2313,7 @@ def get_incident_logs(
 
     safe_limit, safe_offset = validate_pagination_params(limit, offset)
 
-    if not _ensure_tables_ready():
+    if not _tables_initialized:
         raise LogDatabaseError("Persistent log store is unavailable.")
 
     try:
