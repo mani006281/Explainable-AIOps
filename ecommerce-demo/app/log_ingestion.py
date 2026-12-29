@@ -2284,6 +2284,7 @@ def get_incident_logs(
     *,
     correlation_type: Optional[str] = None,
     refresh: bool = False,
+    allow_lazy_persist: bool = True,
     window_seconds: int = 30,
     limit: int = DEFAULT_LOG_QUERY_LIMIT,
     offset: int = 0,
@@ -2292,8 +2293,8 @@ def get_incident_logs(
     Retrieve correlated logs associated with an incident (`aiops_incidents`).
 
     Reuses existing `aiops_incident_log_links` records unless `refresh=True` or
-    no persisted links exist yet for the incident. Always verifies that the
-    incident exists and preserves correlation metadata and disclaimer.
+    (`existing_link is None` and `allow_lazy_persist` is enabled). Always verifies
+    that the incident exists and preserves correlation metadata and disclaimer.
     """
     cleaned_id = str(incident_id or "").strip()
     if not _INCIDENT_ID_PATTERN.match(cleaned_id):
@@ -2337,7 +2338,7 @@ def get_incident_logs(
             ).scalar_one_or_none()
 
             refreshed = False
-            if refresh or existing_link is None:
+            if refresh or (existing_link is None and allow_lazy_persist):
                 _correlate_in_session(
                     session,
                     incident_row,

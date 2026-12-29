@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -186,6 +187,7 @@ def run_tests() -> int:
     print("  STRUCTURED LOG INGESTION — STAGE 1 ISOLATED STORAGE TESTS")
     print("=" * 66)
 
+    saved_auth_enabled = os.environ.get("AIOPS_AUTH_ENABLED")
     test_engine = _new_isolated_sqlite_engine()
     log_ingestion.configure_log_store(test_engine)
     incident_store.configure_incident_store(test_engine)
@@ -193,6 +195,7 @@ def run_tests() -> int:
     incident_store.clear_incident_history()
 
     try:
+        os.environ["AIOPS_AUTH_ENABLED"] = "false"
         # 1. No production database access
         print("\n[1] Isolated database verification")
         _assert(
@@ -1027,6 +1030,10 @@ def run_tests() -> int:
             corr_engine.dispose()
 
     finally:
+        if saved_auth_enabled is None:
+            os.environ.pop("AIOPS_AUTH_ENABLED", None)
+        else:
+            os.environ["AIOPS_AUTH_ENABLED"] = saved_auth_enabled
         log_ingestion.clear_log_fallback()
         incident_store.clear_incident_history()
         log_ingestion.configure_log_store(None)

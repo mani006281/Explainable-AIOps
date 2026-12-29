@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -145,6 +146,7 @@ def run_tests() -> int:
     print("  LOG SEARCH & FILTER API — STAGE 5 ISOLATED TESTS")
     print("=" * 66)
 
+    saved_auth_enabled = os.environ.get("AIOPS_AUTH_ENABLED")
     test_engine = _new_isolated_sqlite_engine()
     log_ingestion.configure_log_store(test_engine)
     incident_store.configure_incident_store(test_engine)
@@ -153,6 +155,7 @@ def run_tests() -> int:
     anomaly_detection.reset_window()
 
     try:
+        os.environ["AIOPS_AUTH_ENABLED"] = "false"
         # 18. Test database isolation
         print("\n[1] Isolated SQLite engine verification")
         _assert(
@@ -819,6 +822,10 @@ def run_tests() -> int:
         )
 
     finally:
+        if saved_auth_enabled is None:
+            os.environ.pop("AIOPS_AUTH_ENABLED", None)
+        else:
+            os.environ["AIOPS_AUTH_ENABLED"] = saved_auth_enabled
         anomaly_detection.reset_window()
         log_ingestion.clear_log_fallback()
         incident_store.clear_incident_history()

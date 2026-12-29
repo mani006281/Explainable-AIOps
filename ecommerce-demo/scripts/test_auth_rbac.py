@@ -32,7 +32,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.pool import NullPool
 
 ECOMMERCE_ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +54,7 @@ import app.routes.users as users_route
 from app.incident_models import (
     AiopsIncident,
     AiopsIncidentEvent,
+    AiopsIncidentLogLink,
     AiopsLogInferenceState,
 )
 from app.main import app as fastapi_app
@@ -820,6 +821,94 @@ def test_login_me_logout_and_full_rbac_matrix() -> None:
                         and ack_events[0]["actor_id"] == analyst_u["user_id"]
                         and ack_events[0]["actor_role"] == "ANALYST",
                         "ANALYST allowed refresh=true & PATCH status records actor_id/actor_role",
+                    )
+
+                    # VIEWER zero-write regression coverage on a fresh incident with matching logs and 0 initial links
+                    zw_incident_id = "INC-RBACZW01"
+                    _seed_incident_and_log(zw_incident_id)
+
+                    def _count_zw_links() -> int:
+                        with incident_store._SessionLocal() as s:
+                            return int(
+                                s.execute(
+                                    select(func.count())
+                                    .select_from(AiopsIncidentLogLink)
+                                    .where(AiopsIncidentLogLink.incident_id == zw_incident_id)
+                                ).scalar_one()
+                            )
+
+                    _assert(
+                        _count_zw_links() == 0,
+                        "Fresh zero-write RBAC incident starts with 0 AiopsIncidentLogLink rows",
+                    )
+
+                    # Test 1: VIEWER with missing links & refresh=false -> 200, zero writes
+                    st_zw1, body_zw1, _ = await _asgi_request(
+                        fastapi_app,
+                        "GET",
+                        f"/aiops/incidents/{zw_incident_id}/logs",
+                        query_string="refresh=false",
+                        headers=viewer_hdr,
+                    )
+                    _assert(
+                        st_zw1 == 200
+                        and body_zw1.get("refreshed") is False
+                        and body_zw1.get("total_count") == 0
+                        and body_zw1.get("correlated_logs") == []
+                        and _count_zw_links() == 0,
+                        "VIEWER GET /incidents/{id}/logs (refresh=false) performs zero DB writes when links missing",
+                        f"status={st_zw1} body={body_zw1} links={_count_zw_links()}",
+                    )
+
+                    # Test 2: VIEWER explicit refresh=true -> 403, link count remains 0
+                    st_zw2, _, _ = await _asgi_request(
+                        fastapi_app,
+                        "GET",
+                        f"/aiops/incidents/{zw_incident_id}/logs",
+                        query_string="refresh=true",
+                        headers=viewer_hdr,
+                    )
+                    _assert(
+                        st_zw2 == 403 and _count_zw_links() == 0,
+                        "VIEWER GET /incidents/{id}/logs (refresh=true) returns 403 with zero links persisted",
+                        f"status={st_zw2} links={_count_zw_links()}",
+                    )
+
+                    # Test 3: ANALYST lazy persistence with refresh=false -> 200, refreshed=True, links persisted
+                    st_zw3, body_zw3, _ = await _asgi_request(
+                        fastapi_app,
+                        "GET",
+                        f"/aiops/incidents/{zw_incident_id}/logs",
+                        query_string="refresh=false",
+                        headers=analyst_hdr,
+                    )
+                    links_after_analyst = _count_zw_links()
+                    _assert(
+                        st_zw3 == 200
+                        and body_zw3.get("refreshed") is True
+                        and isinstance(body_zw3.get("total_count"), int)
+                        and body_zw3["total_count"] >= 1
+                        and len(body_zw3.get("correlated_logs") or []) >= 1
+                        and links_after_analyst == body_zw3["total_count"],
+                        "ANALYST GET /incidents/{id}/logs (refresh=false) retains lazy link persistence",
+                        f"status={st_zw3} refreshed={body_zw3.get('refreshed')} total={body_zw3.get('total_count')} links={links_after_analyst}",
+                    )
+
+                    # Test 4: VIEWER reads already-persisted links with refresh=false -> 200, refreshed=False, count unchanged
+                    st_zw4, body_zw4, _ = await _asgi_request(
+                        fastapi_app,
+                        "GET",
+                        f"/aiops/incidents/{zw_incident_id}/logs",
+                        query_string="refresh=false",
+                        headers=viewer_hdr,
+                    )
+                    _assert(
+                        st_zw4 == 200
+                        and body_zw4.get("refreshed") is False
+                        and body_zw4.get("total_count") == links_after_analyst
+                        and _count_zw_links() == links_after_analyst,
+                        "VIEWER GET /incidents/{id}/logs (refresh=false) reads persisted links without DB writes",
+                        f"status={st_zw4} refreshed={body_zw4.get('refreshed')} total={body_zw4.get('total_count')} links={_count_zw_links()}",
                     )
 
                     # ADMIN resolves incident & attribution recorded cleanly; historical event intact
