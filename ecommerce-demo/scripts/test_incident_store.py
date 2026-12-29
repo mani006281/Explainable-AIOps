@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 
@@ -27,6 +28,7 @@ ECOMMERCE_ROOT = Path(__file__).resolve().parents[1]
 if str(ECOMMERCE_ROOT) not in sys.path:
     sys.path.insert(0, str(ECOMMERCE_ROOT))
 
+import app.incident_store as incident_store
 from app.incident_store import (
     EXPLANATION_DISCLAIMER,
     IncidentDatabaseError,
@@ -507,6 +509,141 @@ def run_tests() -> int:
             _assert(len(reloaded["events"]) == 2, "Audit events persisted across restart")
             _assert(reloaded["events"][1]["description"] == "Before restart", "Event description persisted across restart")
             engine_b.dispose()
+
+        # 15. L2 row-level locking & duplicate transition protection
+        print("\n[15] Concurrent-safe row locking & duplicate transition guards")
+        configure_incident_store(test_engine)
+        init_incident_store()
+        l2_inc = record_incident(
+            path="/orders/",
+            status_code=500,
+            response_time_ms=980.0,
+            reconstruction_error=0.28,
+            threshold=0.025899,
+            per_feature_errors=SAMPLE_FEATURES,
+        )
+
+        orig_session_factory = incident_store._SessionLocal
+        pre_commit_stmts = []
+        committed_flag = False
+
+        def _spied_session_factory():
+            sess = orig_session_factory()
+            real_execute = sess.execute
+            real_commit = sess.commit
+
+            def _spy_execute(statement, *args, **kwargs):
+                if not committed_flag:
+                    pre_commit_stmts.append(statement)
+                return real_execute(statement, *args, **kwargs)
+
+            def _spy_commit():
+                nonlocal committed_flag
+                committed_flag = True
+                return real_commit()
+
+            sess.execute = _spy_execute
+            sess.commit = _spy_commit
+            return sess
+
+        with patch("app.incident_store._SessionLocal", side_effect=_spied_session_factory):
+            ack_l2 = update_incident_status(
+                l2_inc["incident_id"],
+                "Acknowledged",
+                "First acknowledgment with row lock",
+            )
+
+        _assert(
+            len(pre_commit_stmts) == 1,
+            "Initial status-update lookup executes a single query without eager-loading extra queries",
+            f"pre_commit_queries={len(pre_commit_stmts)}",
+        )
+        pg_compiled_sql = str(
+            pre_commit_stmts[0].compile(dialect=postgresql.dialect())
+        )
+        pg_sql_upper = pg_compiled_sql.upper()
+        pg_sql_lower = pg_compiled_sql.lower()
+        _assert(
+            "FOR UPDATE" in pg_sql_upper
+            and "JOIN" not in pg_sql_upper
+            and "aiops_incident_events" not in pg_sql_lower,
+            "Compiled PostgreSQL initial status-update query uses FOR UPDATE without eager-loading join",
+            pg_compiled_sql,
+        )
+
+        ack_status_events = [e for e in ack_l2["events"] if e["event_type"] == "status_changed"]
+        _assert(
+            ack_l2["status"] == "Acknowledged"
+            and len(ack_status_events) == 1
+            and ack_status_events[0]["previous_status"] == "Open"
+            and ack_status_events[0]["new_status"] == "Acknowledged",
+            "Single status_changed event recorded with accurate Open -> Acknowledged transition",
+        )
+
+        # Sequential duplicate transition must fail with HTTP 409 and record no duplicate event
+        try:
+            asyncio.run(
+                aiops_update_incident_status(
+                    l2_inc["incident_id"],
+                    IncidentStatusUpdate(status="Acknowledged", description="Duplicate click"),
+                    principal=None,
+                )
+            )
+            _assert(False, "Sequential duplicate Acknowledged -> Acknowledged returns HTTP 409")
+        except HTTPException as exc:
+            _assert(
+                exc.status_code == 409,
+                "Sequential duplicate Acknowledged -> Acknowledged returns HTTP 409",
+            )
+
+        after_dup = get_incident_by_id(l2_inc["incident_id"])
+        dup_status_events = [e for e in after_dup["events"] if e["event_type"] == "status_changed"]
+        _assert(
+            after_dup["status"] == "Acknowledged"
+            and len(after_dup["events"]) == 2
+            and len(dup_status_events) == 1,
+            "Rejected duplicate transition creates zero extra lifecycle audit events",
+        )
+
+        # Valid next transition Acknowledged -> Resolved records accurate previous/new statuses
+        res_l2 = asyncio.run(
+            aiops_update_incident_status(
+                l2_inc["incident_id"],
+                IncidentStatusUpdate(status="Resolved", description="Mitigated"),
+                principal=None,
+            )
+        )["incident"]
+        res_status_events = [e for e in res_l2["events"] if e["event_type"] == "status_changed"]
+        _assert(
+            res_l2["status"] == "Resolved"
+            and len(res_l2["events"]) == 3
+            and len(res_status_events) == 2
+            and res_status_events[1]["previous_status"] == "Acknowledged"
+            and res_status_events[1]["new_status"] == "Resolved",
+            "Second lifecycle transition records accurate Acknowledged -> Resolved event",
+        )
+
+        # Terminal duplicate transition returns HTTP 409 with zero extra events
+        try:
+            asyncio.run(
+                aiops_update_incident_status(
+                    l2_inc["incident_id"],
+                    IncidentStatusUpdate(status="Resolved", description="Duplicate resolve"),
+                    principal=None,
+                )
+            )
+            _assert(False, "Sequential duplicate Resolved -> Resolved returns HTTP 409")
+        except HTTPException as exc:
+            _assert(
+                exc.status_code == 409,
+                "Sequential duplicate Resolved -> Resolved returns HTTP 409",
+            )
+
+        after_term_dup = get_incident_by_id(l2_inc["incident_id"])
+        _assert(
+            after_term_dup["status"] == "Resolved" and len(after_term_dup["events"]) == 3,
+            "Rejected terminal duplicate transition preserves Resolved status and 3 audit events",
+        )
 
     finally:
         clear_incident_history()

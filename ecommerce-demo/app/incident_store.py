@@ -4237,8 +4237,8 @@ def update_incident_status(
             row = (
                 session.execute(
                     select(AiopsIncident)
-                    .options(selectinload(AiopsIncident.events))
                     .where(AiopsIncident.incident_id == valid_id)
+                    .with_for_update()
                 )
                 .scalar_one_or_none()
             )
