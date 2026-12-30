@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import RefreshBar from '../components/RefreshBar'
 import IncidentAnalyticsSection from '../components/IncidentAnalyticsSection'
 import IncidentPatternsSection from '../components/IncidentPatternsSection'
@@ -17,6 +18,11 @@ const MAX_SEARCH_QUERY_LENGTH = 256
 
 const INCIDENT_STATUS_OPTIONS = Object.freeze(['Open', 'Acknowledged', 'Resolved'])
 const INCIDENT_SEVERITY_OPTIONS = Object.freeze(['Critical', 'High', 'Medium', 'Low'])
+const VALID_INCIDENT_SORT_OPTIONS = Object.freeze([
+  { value: 'timestamp_utc', label: 'Newest first (UTC)' },
+  { value: 'priority', label: 'Priority score (advisory)' },
+])
+const DEFAULT_SORT_BY = 'timestamp_utc'
 
 const AUTO_REFRESH_INTERVAL_OPTIONS = Object.freeze([
   { value: 0, label: 'Off' },
@@ -50,6 +56,16 @@ const FILTER_INPUT_STYLE = {
   fontSize: '0.8rem',
 }
 
+const COMPACT_SELECT_STYLE = {
+  background: 'var(--color-bg-elevated)',
+  border: '1px solid var(--color-border)',
+  borderRadius: 'var(--radius-sm)',
+  color: 'var(--color-text)',
+  padding: '4px 10px',
+  fontSize: '0.78rem',
+  cursor: 'pointer',
+}
+
 function StatusCodeBadge({ code }) {
   if (!code) return <span className="badge badge-muted">&mdash;</span>
   if (code < 300) return <span className="badge badge-success">{code}</span>
@@ -78,6 +94,282 @@ function LifecycleStatusBadge({ status }) {
   if (status === 'Acknowledged') return <span className="badge badge-warning">{status}</span>
   if (status === 'Resolved') return <span className="badge badge-success">{status}</span>
   return <span className="badge badge-muted">{status}</span>
+}
+
+function getPriorityTierBadgeClass(tier) {
+  switch (tier) {
+    case 'P1':
+      return 'badge-danger'
+    case 'P2':
+      return 'badge-warning'
+    case 'P3':
+      return 'badge-info'
+    default:
+      return 'badge-muted'
+  }
+}
+
+function extractPriorityDetails(priority) {
+  if (!priority || typeof priority !== 'object') {
+    return null
+  }
+  const tier =
+    typeof priority.priority_tier === 'string' && priority.priority_tier
+      ? priority.priority_tier
+      : 'P4'
+  const hasScore =
+    typeof priority.priority_score === 'number' && Number.isFinite(priority.priority_score)
+  const scoreLabel = hasScore ? `${priority.priority_score}/100` : '\u2014'
+  const reasons = Array.isArray(priority.priority_reasons)
+    ? priority.priority_reasons.filter((r) => typeof r === 'string' && r.trim())
+    : []
+  const missing = Array.isArray(priority.evidence_missing)
+    ? priority.evidence_missing.filter((m) => typeof m === 'string' && m.trim())
+    : []
+
+  return {
+    tier,
+    scoreLabel,
+    reasons,
+    missing,
+  }
+}
+
+const HOVER_CLOSE_DELAY_MS = 120
+
+function isMovingToNode(event, targetRef) {
+  const nextTarget = event.relatedTarget
+  return Boolean(
+    typeof Node !== 'undefined' &&
+      nextTarget instanceof Node &&
+      targetRef.current &&
+      targetRef.current.contains(nextTarget)
+  )
+}
+
+function PriorityBadge({ priority }) {
+  const tooltipId = useId()
+  const triggerRef = useRef(null)
+  const tooltipRef = useRef(null)
+  const closeTimerRef = useRef(null)
+  const [isTriggerHovered, setIsTriggerHovered] = useState(false)
+  const [isTooltipHovered, setIsTooltipHovered] = useState(false)
+  const [isFocused, setIsFocused] = useState(false)
+  const [isPinned, setIsPinned] = useState(false)
+  const [dismissed, setDismissed] = useState(false)
+  const [coords, setCoords] = useState({ top: 0, left: 0, ready: false })
+
+  const details = extractPriorityDetails(priority)
+  const isHovered = isTriggerHovered || isTooltipHovered
+  const isOpen = Boolean(details) && !dismissed && (isHovered || isFocused || isPinned)
+
+  const cancelHoverClose = useCallback(() => {
+    if (closeTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleHoverClose = useCallback(() => {
+    cancelHoverClose()
+    if (typeof window === 'undefined') {
+      setIsTriggerHovered(false)
+      setIsTooltipHovered(false)
+      return
+    }
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null
+      setIsTriggerHovered(false)
+      setIsTooltipHovered(false)
+    }, HOVER_CLOSE_DELAY_MS)
+  }, [cancelHoverClose])
+
+  useEffect(() => () => cancelHoverClose(), [cancelHoverClose])
+
+  const updateTooltipPosition = useCallback(() => {
+    const triggerEl = triggerRef.current
+    const tooltipEl = tooltipRef.current
+    if (!triggerEl || !tooltipEl || typeof window === 'undefined') return
+
+    const triggerRect = triggerEl.getBoundingClientRect()
+    const tooltipRect = tooltipEl.getBoundingClientRect()
+    const margin = 12
+    const gap = 8
+
+    const maxLeft = Math.max(margin, window.innerWidth - tooltipRect.width - margin)
+    const left = Math.max(margin, Math.min(triggerRect.left, maxLeft))
+
+    const spaceBelow = window.innerHeight - triggerRect.bottom
+    const fitsBelow = spaceBelow >= tooltipRect.height + gap + margin
+    const top = fitsBelow
+      ? triggerRect.bottom + gap
+      : Math.max(margin, triggerRect.top - tooltipRect.height - gap)
+
+    setCoords({ top, left, ready: true })
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      setCoords((prev) => (prev.ready ? { ...prev, ready: false } : prev))
+      return
+    }
+    updateTooltipPosition()
+  }, [isOpen, updateTooltipPosition])
+
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined') return undefined
+
+    const handleViewportChange = () => updateTooltipPosition()
+    const handlePointerDown = (event) => {
+      const target = event.target
+      const isNode = typeof Node !== 'undefined' && target instanceof Node
+      const inTrigger = Boolean(isNode && triggerRef.current && triggerRef.current.contains(target))
+      const inTooltip = Boolean(isNode && tooltipRef.current && tooltipRef.current.contains(target))
+      if (!inTrigger && !inTooltip) {
+        setIsPinned(false)
+      }
+    }
+
+    window.addEventListener('resize', handleViewportChange)
+    window.addEventListener('scroll', handleViewportChange, true)
+    document.addEventListener('pointerdown', handlePointerDown)
+    return () => {
+      window.removeEventListener('resize', handleViewportChange)
+      window.removeEventListener('scroll', handleViewportChange, true)
+      document.removeEventListener('pointerdown', handlePointerDown)
+    }
+  }, [isOpen, updateTooltipPosition])
+
+  if (!details) {
+    return <span className="badge badge-muted">&mdash;</span>
+  }
+
+  const { tier, scoreLabel, reasons, missing } = details
+  const missingCount = missing.length
+
+  const tooltipContent =
+    isOpen && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            ref={tooltipRef}
+            id={tooltipId}
+            role="tooltip"
+            className="priority-tooltip"
+            style={{
+              top: `${coords.top}px`,
+              left: `${coords.left}px`,
+              visibility: coords.ready ? 'visible' : 'hidden',
+            }}
+            onMouseEnter={() => {
+              cancelHoverClose()
+              setIsTooltipHovered(true)
+              setIsTriggerHovered(false)
+            }}
+            onMouseLeave={(e) => {
+              if (isMovingToNode(e, triggerRef)) {
+                cancelHoverClose()
+                setIsTriggerHovered(true)
+                setIsTooltipHovered(false)
+                return
+              }
+              scheduleHoverClose()
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="priority-tooltip-header">
+              <span>Advisory Priority:</span>
+              <span className={`badge ${getPriorityTierBadgeClass(tier)}`}>{tier}</span>
+              <span className="priority-tooltip-score">({scoreLabel})</span>
+            </div>
+
+            <div className="priority-tooltip-warning">
+              Deterministic investigation lead only &mdash; not a proven causal root cause.
+            </div>
+
+            <div className="priority-tooltip-section-label">Priority Reasons</div>
+            {reasons.length > 0 ? (
+              <ul className="priority-tooltip-list">
+                {reasons.map((reason, idx) => (
+                  <li key={`${idx}-${reason.slice(0, 24)}`}>{reason}</li>
+                ))}
+              </ul>
+            ) : (
+              <div className="priority-tooltip-complete">
+                No detailed priority factors returned.
+              </div>
+            )}
+
+            {missingCount > 0 ? (
+              <div className="priority-tooltip-missing">
+                <strong>Missing evidence:</strong> {missing.join(', ')}
+              </div>
+            ) : (
+              <div className="priority-tooltip-complete">
+                Missing evidence: None (all priority factors measured)
+              </div>
+            )}
+          </div>,
+          document.body
+        )
+      : null
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="priority-trigger"
+        aria-describedby={isOpen ? tooltipId : undefined}
+        onMouseEnter={() => {
+          cancelHoverClose()
+          setDismissed(false)
+          setIsTriggerHovered(true)
+          setIsTooltipHovered(false)
+        }}
+        onMouseLeave={(e) => {
+          if (isMovingToNode(e, tooltipRef)) {
+            cancelHoverClose()
+            setIsTooltipHovered(true)
+            setIsTriggerHovered(false)
+            return
+          }
+          scheduleHoverClose()
+        }}
+        onFocus={() => {
+          setDismissed(false)
+          setIsFocused(true)
+        }}
+        onBlur={() => {
+          setIsFocused(false)
+          setIsPinned(false)
+          setDismissed(false)
+        }}
+        onClick={(e) => {
+          e.stopPropagation()
+          setDismissed(false)
+          setIsPinned((prev) => !prev)
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.stopPropagation()
+            setDismissed(true)
+            setIsPinned(false)
+          }
+        }}
+      >
+        <span className={`badge ${getPriorityTierBadgeClass(tier)}`}>{tier}</span>
+        <span className="text-mono" style={{ fontSize: '0.78rem', fontWeight: 600 }}>
+          {scoreLabel}
+        </span>
+        {missingCount > 0 && (
+          <span className="text-muted" style={{ fontSize: '0.7rem' }}>
+            ({missingCount} unmeasured)
+          </span>
+        )}
+      </button>
+      {tooltipContent}
+    </>
+  )
 }
 
 function formatTimestamp(ts) {
@@ -164,6 +456,7 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
     limit: DEFAULT_PAGE_SIZE,
     offset: 0,
   })
+  const [sortBy, setSortBy] = useState(DEFAULT_SORT_BY)
   const [analyticsGranularity, setAnalyticsGranularity] = useState('auto')
   const [analyticsPath, setAnalyticsPath] = useState('')
 
@@ -185,7 +478,7 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
 
   // Request coordination epochs:
   // - combinedEpoch: initial load, Apply/Reset filters, manual or interval refresh
-  // - incidentsEpoch: pagination or page-size changes only
+  // - incidentsEpoch: pagination, page-size, or table sort changes only
   // - analyticsEpoch: granularity or exact endpoint path filter changes only
   const [combinedEpoch, setCombinedEpoch] = useState(0)
   const [incidentsEpoch, setIncidentsEpoch] = useState(0)
@@ -203,6 +496,9 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
 
   const paginationRef = useRef(pagination)
   paginationRef.current = pagination
+
+  const sortByRef = useRef(sortBy)
+  sortByRef.current = sortBy
 
   const analyticsGranularityRef = useRef(analyticsGranularity)
   analyticsGranularityRef.current = analyticsGranularity
@@ -228,7 +524,12 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
   }, [])
 
   const runIncidentsFetch = useCallback(
-    async (filtersSnapshot, paginationSnapshot, { force = true } = {}) => {
+    async (
+      filtersSnapshot,
+      paginationSnapshot,
+      sortBySnapshot = DEFAULT_SORT_BY,
+      { force = true } = {}
+    ) => {
       if (!mountedRef.current) return { ok: false, skipped: true }
 
       if (incidentsControllerRef.current) {
@@ -251,6 +552,10 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
         ...baseParams,
         limit: paginationSnapshot.limit,
         offset: paginationSnapshot.offset,
+      }
+      if (sortBySnapshot === 'priority') {
+        params.sort_by = 'priority'
+        params.include_priority = true
       }
 
       try {
@@ -372,12 +677,13 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
     async ({
       filters,
       pagination: pageState,
+      sortBy: sortState,
       granularity,
       path,
       force = true,
     }) => {
       const [incidentsRes, analyticsRes] = await Promise.allSettled([
-        runIncidentsFetch(filters, pageState, { force }),
+        runIncidentsFetch(filters, pageState, sortState, { force }),
         runAnalyticsFetch(filters, granularity, path, { force }),
       ])
 
@@ -401,18 +707,22 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
     runCombinedFetch({
       filters: appliedFiltersRef.current,
       pagination: paginationRef.current,
+      sortBy: sortByRef.current,
       granularity: analyticsGranularityRef.current,
       path: analyticsPathRef.current,
       force: triggerKind !== 'scheduled',
     })
   }, [combinedEpoch, runCombinedFetch])
 
-  // Pagination-only updates do not re-fetch analytics
+  // Pagination, page-size, and sort-only updates do not re-fetch analytics
   useEffect(() => {
     if (incidentsEpoch === 0) return
-    runIncidentsFetch(appliedFiltersRef.current, paginationRef.current, {
-      force: true,
-    }).then((res) => {
+    runIncidentsFetch(
+      appliedFiltersRef.current,
+      paginationRef.current,
+      sortByRef.current,
+      { force: true }
+    ).then((res) => {
       if (res?.ok && mountedRef.current) {
         setLastRefreshed(new Date())
         setRefreshCount((c) => c + 1)
@@ -491,11 +801,21 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
     setValidationError(null)
     setDraftFilters(INITIAL_FILTERS)
     setAppliedFilters(INITIAL_FILTERS)
+    setSortBy(DEFAULT_SORT_BY)
     setAnalyticsPath('')
     setAnalyticsGranularity('auto')
     setPagination((prev) => ({ ...prev, offset: 0 }))
     combinedTriggerKindRef.current = 'manual'
     setCombinedEpoch((n) => n + 1)
+  }
+
+  const handleSortChange = (e) => {
+    const rawSort = e.target.value
+    const nextSort = rawSort === 'priority' ? 'priority' : DEFAULT_SORT_BY
+    if (nextSort === sortBy) return
+    setSortBy(nextSort)
+    setPagination((prev) => ({ ...prev, offset: 0 }))
+    setIncidentsEpoch((n) => n + 1)
   }
 
   const handlePageSizeChange = (e) => {
@@ -583,8 +903,26 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
       : DEFAULT_MAX_OFFSET
   const hasMore = Boolean(incidentsData?.has_more)
 
+  const priorityCoverage =
+    incidentsData?.priority_coverage && typeof incidentsData.priority_coverage === 'object'
+      ? incidentsData.priority_coverage
+      : null
+  const isBoundedCandidates = priorityCoverage?.scope === 'bounded_candidates'
+  const evaluatedCount =
+    typeof priorityCoverage?.evaluated_count === 'number' &&
+    priorityCoverage.evaluated_count >= 0
+      ? priorityCoverage.evaluated_count
+      : null
+  const paginationTotalCount =
+    isBoundedCandidates && evaluatedCount !== null ? evaluatedCount : totalCount
+  const showPriorityColumn =
+    incidentsData?.sort_by === 'priority' ||
+    Boolean(priorityCoverage?.evaluated) ||
+    incidentList.some((inc) => inc?.priority && typeof inc.priority === 'object')
+
   const currentPage = Math.floor(currentOffset / currentLimit) + 1
-  const totalPages = totalCount > 0 ? Math.ceil(totalCount / currentLimit) : 1
+  const totalPages =
+    paginationTotalCount > 0 ? Math.ceil(paginationTotalCount / currentLimit) : 1
   const prevOffset = Math.max(0, currentOffset - currentLimit)
   const nextOffset = currentOffset + currentLimit
   const canGoPrev = !incidentsLoading && currentOffset > 0
@@ -815,7 +1153,7 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
           'Feature contributions represent reconstruction-error contributions from the LSTM Autoencoder, not proven causal root causes.'}
       </div>
 
-      {/* Incident Log Header & Page Size Controls */}
+      {/* Incident Log Header, Sort & Page Size Controls */}
       <div className="flex-between mb-md" style={{ flexWrap: 'wrap', gap: 'var(--spacing-sm)' }}>
         <div className="flex-center gap-sm" style={{ flexWrap: 'wrap' }}>
           <div
@@ -827,8 +1165,16 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
           {incidentsData && (
             <span className="badge badge-muted text-mono">
               {incidentList.length > 0
-                ? `Showing ${rangeStart}\u2013${rangeEnd} of ${totalCount.toLocaleString('en-US')}`
-                : `0 shown (${totalCount.toLocaleString('en-US')} total)`}
+                ? isBoundedCandidates
+                  ? `Showing ${rangeStart}\u2013${rangeEnd} of ${paginationTotalCount.toLocaleString('en-US')} ranked${
+                      totalCount > paginationTotalCount
+                        ? ` (${totalCount.toLocaleString('en-US')} total matching)`
+                        : ''
+                    }`
+                  : `Showing ${rangeStart}\u2013${rangeEnd} of ${totalCount.toLocaleString('en-US')}`
+                : isBoundedCandidates
+                  ? `0 shown (${paginationTotalCount.toLocaleString('en-US')} ranked)`
+                  : `0 shown (${totalCount.toLocaleString('en-US')} total)`}
             </span>
           )}
           {incidentsData?.storage_mode && (
@@ -849,31 +1195,55 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
           )}
         </div>
 
-        <label className="flex-center gap-xs" style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
-          <span>Page size:</span>
-          <select
-            aria-label="Incidents page size"
-            value={pagination.limit}
-            onChange={handlePageSizeChange}
-            disabled={incidentsLoading}
-            style={{
-              background: 'var(--color-bg-elevated)',
-              border: '1px solid var(--color-border)',
-              borderRadius: 'var(--radius-sm)',
-              color: 'var(--color-text)',
-              padding: '4px 10px',
-              fontSize: '0.78rem',
-              cursor: 'pointer',
-            }}
-          >
-            {PAGE_SIZE_OPTIONS.map((size) => (
-              <option key={size} value={size}>
-                {size} per page
-              </option>
-            ))}
-          </select>
-        </label>
+        <div className="flex-center gap-md" style={{ flexWrap: 'wrap' }}>
+          <label className="flex-center gap-xs" style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
+            <span>Sort by:</span>
+            <select
+              aria-label="Incidents sort order"
+              value={sortBy}
+              onChange={handleSortChange}
+              disabled={incidentsLoading}
+              style={COMPACT_SELECT_STYLE}
+            >
+              {VALID_INCIDENT_SORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex-center gap-xs" style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
+            <span>Page size:</span>
+            <select
+              aria-label="Incidents page size"
+              value={pagination.limit}
+              onChange={handlePageSizeChange}
+              disabled={incidentsLoading}
+              style={COMPACT_SELECT_STYLE}
+            >
+              {PAGE_SIZE_OPTIONS.map((size) => (
+                <option key={size} value={size}>
+                  {size} per page
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       </div>
+
+      {(showPriorityColumn || (priorityCoverage?.partial_coverage && priorityCoverage?.note)) && (
+        <div className="disclaimer-box mb-md" role="note">
+          <strong>Advisory Priority:</strong> Scores (0&ndash;100, P1&ndash;P4) rank investigation
+          attention only and are not proven causal root causes.{' '}
+          {priorityCoverage?.note && (
+            <span>
+              {priorityCoverage.partial_coverage ? <strong>Partial coverage: </strong> : null}
+              {priorityCoverage.note}
+            </span>
+          )}
+        </div>
+      )}
 
       {incidentsError && (
         <div className="error-banner" role="alert">
@@ -914,6 +1284,7 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
                 <th>Endpoint</th>
                 <th>Severity</th>
                 <th>Lifecycle</th>
+                {showPriorityColumn && <th>Priority (Advisory)</th>}
                 <th>HTTP</th>
                 <th>Latency (ms)</th>
                 <th>Recon. Error</th>
@@ -960,6 +1331,11 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
                     <td>
                       <LifecycleStatusBadge status={inc.status} />
                     </td>
+                    {showPriorityColumn && (
+                      <td>
+                        <PriorityBadge priority={inc.priority} />
+                      </td>
+                    )}
                     <td>
                       <StatusCodeBadge code={inc.status_code} />
                     </td>
@@ -1030,8 +1406,14 @@ export default function IncidentsPage({ onSelectIncident, onPivotToLogs }) {
           style={{ flexWrap: 'wrap', gap: 'var(--spacing-sm)', fontSize: '0.8rem' }}
         >
           <div className="text-muted text-mono">
-            Page {currentPage} of {totalPages} &middot; Total matching:{' '}
-            {totalCount.toLocaleString('en-US')}
+            Page {currentPage} of {totalPages} &middot;{' '}
+            {isBoundedCandidates
+              ? `Ranked: ${paginationTotalCount.toLocaleString('en-US')}${
+                  totalCount > paginationTotalCount
+                    ? ` of ${totalCount.toLocaleString('en-US')} total matching`
+                    : ''
+                }`
+              : `Total matching: ${totalCount.toLocaleString('en-US')}`}
             {offsetCapReached && (
               <span className="text-warning" style={{ marginLeft: 8 }}>
                 (Max offset {maxOffset.toLocaleString('en-US')} reached; narrow filters for older records)

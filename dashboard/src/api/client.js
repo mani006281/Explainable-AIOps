@@ -45,6 +45,8 @@ const INCIDENT_QUERY_KEYS = [
   'start_time',
   'end_time',
   'q',
+  'sort_by',
+  'include_priority',
 ]
 
 const INCIDENT_SUMMARY_QUERY_KEYS = [
@@ -116,6 +118,7 @@ const ADMIN_AUDIT_QUERY_KEYS = [
 
 const MAX_INCIDENT_QUERY_LIMIT = 100
 const MAX_INCIDENT_QUERY_OFFSET = 10000
+const VALID_INCIDENT_SORT_BY = Object.freeze(['timestamp_utc', 'priority'])
 const MAX_INCIDENT_PATH_LENGTH = 255
 const MAX_ANALYTICS_ENDPOINT_LIMIT = 50
 const VALID_ANALYTICS_GRANULARITIES = Object.freeze(['auto', 'hour', 'day'])
@@ -451,7 +454,7 @@ function buildSearchParams(params, allowedKeys) {
       }
     } else if (
       typeof value === 'boolean' &&
-      (key === 'refresh' || key === 'include_inactive')
+      (key === 'refresh' || key === 'include_inactive' || key === 'include_priority')
     ) {
       searchParams.set(key, String(value))
     }
@@ -693,6 +696,24 @@ function normalizeIncidentPaginationParams(params = {}) {
       normalized.offset > MAX_INCIDENT_QUERY_OFFSET
     ) {
       throw new Error(`offset must be an integer between 0 and ${MAX_INCIDENT_QUERY_OFFSET}`)
+    }
+  }
+  if (normalized.sort_by !== undefined && normalized.sort_by !== null) {
+    if (typeof normalized.sort_by !== 'string') {
+      throw new Error(`sort_by must be one of: ${VALID_INCIDENT_SORT_BY.join(', ')}.`)
+    }
+    if (normalized.sort_by.includes('\0')) {
+      throw new Error('sort_by must not contain NUL bytes.')
+    }
+    const cleanedSortBy = normalized.sort_by.trim().toLowerCase()
+    if (!VALID_INCIDENT_SORT_BY.includes(cleanedSortBy)) {
+      throw new Error(`sort_by must be one of: ${VALID_INCIDENT_SORT_BY.join(', ')}.`)
+    }
+    normalized.sort_by = cleanedSortBy
+  }
+  if (normalized.include_priority !== undefined && normalized.include_priority !== null) {
+    if (typeof normalized.include_priority !== 'boolean') {
+      throw new Error('include_priority must be a boolean.')
     }
   }
   return normalized

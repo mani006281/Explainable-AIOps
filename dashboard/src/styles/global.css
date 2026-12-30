@@ -406,6 +406,91 @@ a:hover { text-decoration: underline; }
 .data-table tbody tr { cursor: pointer; transition: background var(--transition); }
 .data-table tbody tr:hover { background: var(--color-bg-elevated); }
 
+/* ── Priority Badge & Accessible Tooltip ── */
+.priority-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  color: inherit;
+  cursor: help;
+  white-space: nowrap;
+  transition: background var(--transition);
+}
+.priority-trigger:hover {
+  background: rgba(99, 102, 241, 0.12);
+}
+.priority-trigger:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  background: rgba(99, 102, 241, 0.14);
+}
+.priority-tooltip {
+  position: fixed;
+  z-index: 1200;
+  width: min(360px, calc(100vw - 24px));
+  background: var(--color-bg-card);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  padding: 12px 14px;
+  color: var(--color-text);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  pointer-events: auto;
+}
+.priority-tooltip-header {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+.priority-tooltip-score {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+.priority-tooltip-warning {
+  font-size: 0.74rem;
+  color: var(--color-primary);
+  background: rgba(99, 102, 241, 0.1);
+  border: 1px solid rgba(99, 102, 241, 0.25);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  margin-bottom: 8px;
+}
+.priority-tooltip-section-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--color-text-dim);
+  margin-bottom: 4px;
+}
+.priority-tooltip-list {
+  margin: 0 0 8px 16px;
+  padding: 0;
+  color: var(--color-text-muted);
+}
+.priority-tooltip-list li {
+  margin-bottom: 2px;
+}
+.priority-tooltip-missing {
+  font-size: 0.74rem;
+  color: var(--color-warning);
+  margin-top: 4px;
+}
+.priority-tooltip-complete {
+  font-size: 0.74rem;
+  color: var(--color-text-dim);
+  margin-top: 4px;
+}
+
 /* ── Metric value ── */
 .metric-value {
   font-size: 1.8rem;
